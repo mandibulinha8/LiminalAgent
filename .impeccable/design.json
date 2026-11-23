@@ -1,0 +1,116 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-24T00:34:20.7717731+01:00",
+  "title": "Design System: Liminal",
+  "extensions": {
+    "colorMeta": {
+      "local": { "role": "primary", "displayName": "Local Cyan", "canonical": "cyan", "tonalRamp": ["oklch(15% 0.12 195)", "oklch(26% 0.12 195)", "oklch(38% 0.12 195)", "oklch(50% 0.12 195)", "oklch(62% 0.12 195)", "oklch(74% 0.12 195)", "oklch(86% 0.12 195)", "oklch(95% 0.12 195)"] },
+      "cloud": { "role": "primary", "displayName": "Cloud Magenta", "canonical": "magenta", "tonalRamp": ["oklch(15% 0.15 330)", "oklch(26% 0.15 330)", "oklch(38% 0.15 330)", "oklch(50% 0.15 330)", "oklch(62% 0.15 330)", "oklch(74% 0.15 330)", "oklch(86% 0.15 330)", "oklch(95% 0.15 330)"] },
+      "success": { "role": "secondary", "displayName": "Verified Green", "canonical": "green", "tonalRamp": ["oklch(15% 0.12 145)", "oklch(26% 0.12 145)", "oklch(38% 0.12 145)", "oklch(50% 0.12 145)", "oklch(62% 0.12 145)", "oklch(74% 0.12 145)", "oklch(86% 0.12 145)", "oklch(95% 0.12 145)"] },
+      "warning": { "role": "secondary", "displayName": "Decision Yellow", "canonical": "yellow", "tonalRamp": ["oklch(15% 0.12 95)", "oklch(26% 0.12 95)", "oklch(38% 0.12 95)", "oklch(50% 0.12 95)", "oklch(62% 0.12 95)", "oklch(74% 0.12 95)", "oklch(86% 0.12 95)", "oklch(95% 0.12 95)"] },
+      "failure": { "role": "tertiary", "displayName": "Failure Red", "canonical": "red", "tonalRamp": ["oklch(15% 0.16 25)", "oklch(26% 0.16 25)", "oklch(38% 0.16 25)", "oklch(50% 0.16 25)", "oklch(62% 0.16 25)", "oklch(74% 0.16 25)", "oklch(86% 0.16 25)", "oklch(95% 0.16 25)"] },
+      "secondary": { "role": "neutral", "displayName": "Secondary Gray", "canonical": "gray", "tonalRamp": ["oklch(15% 0 0)", "oklch(26% 0 0)", "oklch(38% 0 0)", "oklch(50% 0 0)", "oklch(62% 0 0)", "oklch(74% 0 0)", "oklch(86% 0 0)", "oklch(95% 0 0)"] },
+      "input": { "role": "neutral", "displayName": "Active White", "canonical": "white", "tonalRamp": ["oklch(15% 0 0)", "oklch(26% 0 0)", "oklch(38% 0 0)", "oklch(50% 0 0)", "oklch(62% 0 0)", "oklch(74% 0 0)", "oklch(86% 0 0)", "oklch(95% 0 0)"] }
+    },
+    "typographyMeta": {
+      "body": { "displayName": "Terminal Monospace", "purpose": "Carries headers, trace content, telemetry, help, and input in aligned character cells." }
+    },
+    "shadows": [],
+    "motion": [
+      { "name": "state-change", "value": "immediate", "purpose": "Routing, approval, verification, and failure checkpoints appear without ornamental transition." },
+      { "name": "frame-coalescing", "value": "16ms", "purpose": "Batches terminal redraws while assistant text streams into one current entry." },
+      { "name": "reasoning-presence", "value": "immediate", "purpose": "The ephemeral thinking row grows with separated reasoning and clears without a transition at every final, tool, error, cancellation, retry, or completion boundary." }
+    ],
+    "breakpoints": [
+      { "name": "compact-title", "value": "20ch" },
+      { "name": "workspace-detail", "value": "72ch" },
+      { "name": "session-detail", "value": "100ch" },
+      { "name": "minimum-full-frame", "value": "4 rows" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Header Rail",
+      "kind": "nav",
+      "description": "Names product, mode, provider, and optional workspace in one compact terminal rail.",
+      "html": "<div class=\"ds-header\"><strong>LIMINAL&nbsp;&nbsp;AUTO&nbsp;&nbsp;<span>LOCAL</span></strong><i>──────── liminal</i></div>",
+      "css": ".ds-header { display: flex; justify-content: space-between; gap: 2ch; color: inherit; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre; } .ds-header strong { color: cyan; font-weight: 400; } .ds-header i { color: gray; font-style: normal; overflow: hidden; }"
+    },
+    {
+      "name": "Timeline Checkpoint",
+      "kind": "custom",
+      "refersTo": "timeline-warning",
+      "description": "A durable tagged event row whose identity remains visible without color.",
+      "html": "<div class=\"ds-checkpoint\">[tool] read_file package.json</div>",
+      "css": ".ds-checkpoint { color: yellow; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }"
+    },
+    {
+      "name": "Ephemeral Thinking Row",
+      "kind": "custom",
+      "refersTo": "thinking-row",
+      "description": "Shows separated local reasoning as one dim temporary signal and never as a durable checkpoint.",
+      "html": "<div class=\"ds-thinking\">[thinking] Inspecting the repository…</div>",
+      "css": ".ds-thinking { color: gray; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }"
+    },
+    {
+      "name": "Diff Checkpoint",
+      "kind": "custom",
+      "description": "Preserves diff syntax markers while adding semantic ANSI treatment.",
+      "html": "<div class=\"ds-diff\"><span class=\"ds-diff-header\">@@ change @@</span><br><span class=\"ds-diff-add\">+added line</span><br><span class=\"ds-diff-remove\">-removed line</span></div>",
+      "css": ".ds-diff { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre; } .ds-diff-header { color: cyan; } .ds-diff-add { color: green; } .ds-diff-remove { color: red; }"
+    },
+    {
+      "name": "Telemetry Rail",
+      "kind": "custom",
+      "description": "Reports execution, routing, context, tokens, and cost availability in atomic fields.",
+      "html": "<div class=\"ds-telemetry\"> RUNNING · L2/C0 · 50% ctx · tokens L:120 C:not reported · cost not reported </div>",
+      "css": ".ds-telemetry { color: gray; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }"
+    },
+    {
+      "name": "Composer",
+      "kind": "input",
+      "refersTo": "composer",
+      "description": "The decisive one-line prompt, bright against secondary telemetry.",
+      "html": "<div class=\"ds-composer\" role=\"textbox\" aria-label=\"Coding instruction\"> › fix the failing tests</div>",
+      "css": ".ds-composer { color: white; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; white-space: nowrap; overflow: hidden; } .ds-composer:focus-visible { outline: 1px solid currentColor; outline-offset: 1px; }"
+    },
+    {
+      "name": "Approval Prompt",
+      "kind": "input",
+      "refersTo": "composer",
+      "description": "Names a permission category and its current-launch scope, defaults to denial, and remembers only acceptance while policy denials remain authoritative.",
+      "html": "<div class=\"ds-approval\" role=\"textbox\" aria-label=\"Approval response\"> ALLOW write FOR THIS LAUNCH? y/N</div><div class=\"ds-approval-status\">[status] permissions write, shell</div>",
+      "css": ".ds-approval, .ds-approval-status { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; white-space: nowrap; overflow: hidden; } .ds-approval { color: white; } .ds-approval-status { color: gray; margin-top: 1em; } .ds-approval:focus-visible { outline: 1px solid yellow; outline-offset: 1px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Coding Flight Recorder",
+    "overview": "Liminal is a serious terminal instrument: one active run owns attention, consequential events become durable checkpoints in a chronological trace, and compact rails keep routing and resource state visible without enclosing every event in chrome. Streaming assistant text is the live signal; tools, approvals, routing, verification, and failures are the record.\n\nThe surface is terminal-native and code-first. Hierarchy comes from position, stable textual tags, brightness, and semantic ANSI roles rather than panels or decoration. The same state must remain unambiguous when color is disabled or controlled by the user's terminal palette.",
+    "keyCharacteristics": [
+      "Continuous chronological trace with in-place assistant streaming.",
+      "Ephemeral local reasoning appears as one dim `[thinking]` row and is removed when final output begins; it never becomes a checkpoint.",
+      "Compact header, telemetry, composer, and help rails.",
+      "Explicit provider, event, approval, and failure labels.",
+      "Keyboard-complete, bounded, and readable without color."
+    ],
+    "rules": [
+      { "name": "The Text Survives Color Rule", "body": "Every semantic color is paired with a stable textual label such as `[route]`, `[approval]`, `[verified]`, or `[error]`; `NO_COLOR` removes decoration, never meaning.", "section": "colors" },
+      { "name": "The Provider Split Rule", "body": "Local and cloud never share a color or an unlabeled state: cyan belongs to local work, magenta belongs to cloud work and routing.", "section": "colors" },
+      { "name": "The One Terminal Voice Rule", "body": "Do not simulate display typography with ASCII art, oversized banners, or mixed character sets; the trace earns hierarchy through structure.", "section": "typography" },
+      { "name": "The Rails Hold Rule", "body": "Preserve the composer and essential state rails before secondary workspace, session, token, or help detail.", "section": "layout" },
+      { "name": "The Flat Instrument Rule", "body": "Use position, a single header rule, brightness, and persistent tags for separation; never put every event in a box.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do keep every event meaningful through its textual tag when ANSI color is unavailable.",
+      "Do preserve chronological checkpoints after streaming, routing, approval, verification, or failure.",
+      "Do remove secondary rail fields as complete units before clipping active task content.",
+      "Do keep the readline interface complete as the accessibility and unsupported-terminal fallback."
+    ],
+    "donts": [
+      "Don't use color as the only provider, success, warning, or failure signal.",
+      "Don't add ornamental animation; streaming text and immediate state changes are the authored motion.",
+      "Don't wrap every event in a panel, border, or modal dialog.",
+      "Don't report cost, token, or context values the provider did not supply."
+    ]
+  }
+}

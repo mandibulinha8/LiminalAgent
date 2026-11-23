@@ -1,0 +1,8 @@
+{
+  "name": "@liminal/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": { "liminal": "dist/index.js" },
+  "dependencies": { "@liminal/config": "workspace:*", "@liminal/core": "workspace:*", "@liminal/providers": "workspace:*", "@liminal/shared": "workspace:*", "commander": "^14.0.2", "pino": "^10.1.0" }
+}

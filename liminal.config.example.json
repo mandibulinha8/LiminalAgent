@@ -1,0 +1,26 @@
+{
+  "model": {
+    "mode": "auto",
+    "local": {
+      "baseUrl": "http://localhost:8080/v1",
+      "model": "qwen-local",
+      "contextSize": 150000,
+      "temperature": 0.2,
+      "maxTokens": 10000,
+      "enableThinking": true
+    },
+    "cloud": { "provider": "codex", "executable": "codex" }
+  },
+  "routing": {
+    "maxLocalAttempts": 2,
+    "autoEscalation": true,
+    "requireApprovalBeforeCloud": true
+  },
+  "permissions": {
+    "read": "allow",
+    "fileEdits": "ask",
+    "shell": "ask",
+    "git": "allow",
+    "cloud": "ask"
+  }
+}

@@ -1,0 +1,179 @@
+export type ModelMode = 'auto' | 'local' | 'cloud';
+export type ProviderKind = 'local' | 'cloud';
+export type MessageRole = 'system' | 'user' | 'assistant' | 'tool';
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export interface Message {
+  id: string;
+  role: MessageRole;
+  content: string;
+  createdAt: string;
+  toolCallId?: string;
+  toolCalls?: ToolCall[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface Usage {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+}
+
+export interface ProviderCapabilities {
+  streaming: boolean;
+  toolCalling: boolean;
+  usage: boolean;
+}
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface GenerationRequest {
+  messages: Message[];
+  tools?: ToolDefinition[];
+  signal?: AbortSignal;
+  workspace: string;
+  handoff?: CloudHandoff;
+}
+
+export type ProviderEvent =
+  | { type: 'text-delta'; delta: string }
+  | { type: 'reasoning-delta'; delta: string }
+  | { type: 'tool-call-delta'; index: number; id?: string; name?: string; arguments?: string }
+  | { type: 'usage'; usage: Usage }
+  | { type: 'done'; finishReason?: string };
+
+export interface GenerationResult {
+  content: string;
+  toolCalls: ToolCall[];
+  usage?: Usage;
+  finishReason?: string;
+}
+
+export interface ModelProvider {
+  readonly id: string;
+  readonly kind: ProviderKind;
+  readonly capabilities: ProviderCapabilities;
+  generate(request: GenerationRequest, onEvent?: (event: ProviderEvent) => void): Promise<GenerationResult>;
+  healthCheck?(signal?: AbortSignal): Promise<{ ok: boolean; detail?: string }>;
+}
+
+export type PermissionLevel = 'allow' | 'ask' | 'deny';
+export type PermissionKind = 'read' | 'write' | 'shell' | 'git' | 'cloud';
+
+export interface ToolContext {
+  workspace: string;
+  signal?: AbortSignal;
+  timeoutMs: number;
+}
+
+export interface ToolResult {
+  ok: boolean;
+  output: string;
+  truncated: boolean;
+  errorKind?: 'validation' | 'permission' | 'environment' | 'execution' | 'timeout' | 'cancelled';
+  metadata?: Record<string, unknown>;
+}
+
+export interface ToolSpec {
+  definition: ToolDefinition;
+  permission: PermissionKind;
+  timeoutMs: number;
+  destructive?: boolean;
+  execute(input: unknown, context: ToolContext): Promise<ToolResult>;
+}
+
+export interface ApprovalRequest {
+  tool: string;
+  permission: PermissionKind;
+  input: unknown;
+  reason: string;
+}
+
+export interface ApprovalHandler {
+  approve(request: ApprovalRequest): Promise<boolean>;
+  isApproved?(permission: PermissionKind): boolean;
+}
+
+export interface CloudHandoff {
+  objective: string;
+  project: string;
+  relevantFiles: string[];
+  completedWork: string[];
+  gitDiff: string;
+  errors: string[];
+  verification: string[];
+  unresolvedProblem: string;
+}
+
+export interface RoutingEvent {
+  at: string;
+  from?: ProviderKind;
+  to: ProviderKind;
+  reason: string;
+}
+
+export interface UsageLedger {
+  localRequests: number;
+  cloudRequests: number;
+  cloudEscalations: number;
+  localDurationMs: number;
+  cloudDurationMs: number;
+  localTokens: Usage;
+  cloudTokens: Usage;
+  escalationReasons: string[];
+  completed: boolean;
+}
+
+export interface Session {
+  schemaVersion: 1;
+  id: string;
+  workspace: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  mode: ModelMode;
+  messages: Message[];
+  routing: RoutingEvent[];
+  toolSummaries: string[];
+  taskState: { objective?: string; facts: string[]; unresolvedErrors: string[]; verifiedOutcomes: string[] };
+  usage: UsageLedger;
+}
+
+export type AgentEvent =
+  | { type: 'run-started'; sessionId: string; mode: ModelMode }
+  | { type: 'provider-selected'; provider: ProviderKind; reason: string }
+  | { type: 'text-delta'; provider: ProviderKind; delta: string }
+  | { type: 'reasoning-delta'; provider: ProviderKind; delta: string }
+  | { type: 'tool-started'; name: string; input: unknown }
+  | { type: 'approval-required'; request: ApprovalRequest }
+  | { type: 'tool-finished'; name: string; result: ToolResult }
+  | { type: 'routing'; event: RoutingEvent }
+  | { type: 'context-status'; characters: number; maximum: number; messages: number }
+  | { type: 'usage-updated'; usage: UsageLedger }
+  | { type: 'verification'; message: string; ok: boolean }
+  | { type: 'error'; message: string; recoverable: boolean }
+  | { type: 'run-finished'; sessionId: string; result: string; provider: ProviderKind };
+
+export const createId = (): string => crypto.randomUUID();
+export const nowIso = (): string => new Date().toISOString();
+
+export const emptyUsageLedger = (): UsageLedger => ({
+  localRequests: 0,
+  cloudRequests: 0,
+  cloudEscalations: 0,
+  localDurationMs: 0,
+  cloudDurationMs: 0,
+  localTokens: {},
+  cloudTokens: {},
+  escalationReasons: [],
+  completed: false,
+});
