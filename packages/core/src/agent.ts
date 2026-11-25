@@ -47,20 +47,21 @@ export class AgentEngine {
   setMode(mode: LiminalConfig['model']['mode']): void { this.router.setMode(mode); }
   getMode(): LiminalConfig['model']['mode'] { return this.router.getMode(); }
 
-  async run(objective: string, options?: { session?: Session; signal?: AbortSignal; task?: string; workspace?: string }): Promise<{ session: Session; result: string }> {
+  async run(objective: string, options?: { session?: Session; signal?: AbortSignal; task?: string; workspace?: string; provider?: ProviderKind; recordObjective?: boolean; phase?: { label: string; instruction: string } }): Promise<{ session: Session; result: string }> {
     const session = options?.session ?? await this.deps.sessions.create(options?.workspace ?? process.cwd(), this.router.getMode(), objective.slice(0, 80));
     session.mode = this.router.getMode();
     session.taskState.objective = objective;
     session.taskState.unresolvedErrors = [];
-    session.messages.push(message('user', objective));
+    if (options?.recordObjective !== false) session.messages.push(message('user', objective));
+    if (options?.phase) session.messages.push(message('system', `Current execution block: ${options.phase.label}\n${options.phase.instruction}\nComplete these ordered objectives in one continuous run. Preserve useful findings and results in the shared session for the next provider block.`, { metadata: { kind: 'execution-phase' } }));
     const toolSummaryStart = session.toolSummaries.length;
     const verificationStart = session.taskState.verifiedOutcomes.length;
     this.emit({ type: 'run-started', sessionId: session.id, mode: session.mode });
     const state: RoutingState = { localAttempts: 0, escalated: false, consecutiveNoProgress: 0, verificationFailures: 0 };
-    const selection = this.router.select(objective, options?.task);
-    const hybridDesign = this.router.getMode() === 'auto' && isInterfaceDesignTask(objective, selection.task);
+    const selection = options?.provider ? { provider: options.provider, task: options.task ?? 'confirmed-phase', reason: `confirmed execution phase → ${options.provider}` } : this.router.select(objective, options?.task);
+    const hybridDesign = !options?.phase && this.router.getMode() === 'auto' && isInterfaceDesignTask(objective, selection.task);
     let providerKind: ProviderKind = hybridDesign ? 'cloud' : selection.provider;
-    if (hybridDesign || needsExecutionPlan(objective, selection.task)) this.emit({ type: 'execution-plan', phases: [
+    if (!options?.phase && (hybridDesign || needsExecutionPlan(objective, selection.task))) this.emit({ type: 'execution-plan', phases: [
       { label: hybridDesign ? 'Definir la dirección conceptual de la interfaz' : 'Inspeccionar el proyecto y las restricciones afectadas', provider: hybridDesign ? 'local' : providerKind },
       { label: 'Implementar los cambios solicitados', provider: providerKind },
       { label: 'Verificar el resultado y comunicarlo', provider: providerKind },
@@ -244,7 +245,7 @@ export class AgentEngine {
       }
 
       state.consecutiveNoProgress++;
-      const escalated = await this.maybeEscalate(session, state, { kind: 'no-progress', detail: 'local model returned neither text nor tool calls' }, objective);
+      const escalated = options?.provider ? false : await this.maybeEscalate(session, state, { kind: 'no-progress', detail: 'local model returned neither text nor tool calls' }, objective);
       if (escalated) providerKind = 'cloud';
     }
     if (providerKind === 'local' && session.toolSummaries.length > toolSummaryStart) {

@@ -7,6 +7,7 @@ export class RememberingApprovalHandler implements ApprovalHandler {
 
   isApproved(permission: PermissionKind): boolean { return this.approved.has(permission); }
   granted(): PermissionKind[] { return [...this.approved]; }
+  grant(permission: PermissionKind): void { this.approved.add(permission); }
   clear(): void { this.approved.clear(); }
 
   async approve(request: ApprovalRequest): Promise<boolean> {

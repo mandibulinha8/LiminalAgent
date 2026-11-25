@@ -1,4 +1,4 @@
-import type { AgentEvent, Message, ModelMode, ProviderKind, ToolResult, UsageLedger } from '@liminal/shared';
+import type { AgentEvent, ExecutionPhase, Message, ModelMode, ProviderKind, ToolResult, UsageLedger } from '@liminal/shared';
 import type { LiminalConfig } from '@liminal/config';
 import type { DesktopSnapshot, SessionSummary, WorkspaceInspection } from './contracts.js';
 
@@ -33,6 +33,7 @@ let autoFollow = true;
 let activeActivityProvider: ProviderKind | undefined;
 let runStartActivity: HTMLDetailsElement | undefined;
 let queuedRuns: NonNullable<DesktopSnapshot['activeSession']>['queuedRuns'] = [];
+let pendingOptimisticMessage: HTMLElement | undefined;
 
 const setRunning = (value: boolean) => {
   running = value;
@@ -367,6 +368,7 @@ const applySnapshot = (value: DesktopSnapshot) => {
 const handleAgentEvent = (event: AgentEvent) => {
   switch (event.type) {
     case 'run-started':
+      pendingOptimisticMessage = undefined;
       activeActivityProvider = undefined;
       runStartActivity = addActivity('Run started', event.mode);
       if (!assistant) { assistant = addMessage('assistant'); assistant.classList.add('assistant-pending'); assistant.innerHTML = '<span class="pending-copy"><span class="mini-spinner" aria-hidden="true"></span><span>Working…</span></span>'; }
@@ -429,8 +431,40 @@ window.liminal.onEvent((value) => {
     queuedRuns = (queuedRuns ?? []).filter((run) => run.id !== value.run.id); renderQueue();
     autoFollow = true; addMessage('user', value.run.objective); assistant = undefined; assistantText = ''; reasoningText = '';
   }
+  if (value.type === 'run-plan') {
+    approval.hidden = false;
+    approval.classList.add('plan-confirmation');
+    const cloudAvailable = currentConfig.model.cloud.enabled && currentConfig.permissions.cloud !== 'deny';
+    approval.innerHTML = `<strong>Revisa el plan antes de empezar</strong><p>${escapeHtml(value.reason)}</p><ol>${value.phases.map((phase, index) => `<li><div><span>${escapeHtml(phase.label)}</span><small>${escapeHtml(phase.instruction)}</small></div><label><span class="sr-only">Modelo para ${escapeHtml(phase.label)}</span><select data-plan-provider="${index}"><option value="local" ${phase.provider === 'local' ? 'selected' : ''}>Local · Qwen</option><option value="cloud" ${phase.provider === 'cloud' ? 'selected' : ''} ${cloudAvailable ? '' : 'disabled'}>Cloud · Codex</option></select></label></li>`).join('')}</ol><p class="plan-consent">Al iniciar, autorizas el uso de Codex durante este lanzamiento si alguna fase está asignada a Cloud.</p><div class="approval-actions"><button class="approve" type="button">Iniciar</button><button class="deny" type="button">Cancelar</button></div>`;
+    const decide = (accepted: boolean) => {
+      const phases: ExecutionPhase[] | undefined = accepted ? value.phases.map((phase, index) => ({ ...phase, provider: approval.querySelector<HTMLSelectElement>(`[data-plan-provider="${index}"]`)?.value === 'cloud' ? 'cloud' : 'local' })) : undefined;
+      approval.hidden = true; approval.classList.remove('plan-confirmation'); approval.innerHTML = '';
+      if (phases) addExecutionPlan(phases);
+      void window.liminal.resolveRunPlan(value.id, phases)
+        .then(() => window.liminal.snapshot())
+        .then((snapshot) => renderGrantedPermissions(snapshot.grantedPermissions))
+        .catch((error) => { addActivity('Plan confirmation failed', String(error), 'error'); setRunning(false); });
+    };
+    approval.querySelector('.approve')?.addEventListener('click', () => decide(true));
+    approval.querySelector('.deny')?.addEventListener('click', () => decide(false));
+    approval.querySelector<HTMLSelectElement>('select')?.focus();
+  }
+  if (value.type === 'run-plan-cancelled') {
+    pendingOptimisticMessage?.remove(); pendingOptimisticMessage = undefined;
+    assistant?.remove(); assistant = undefined; assistantText = '';
+    addActivity('Plan cancelled', 'No execution phase was started.', 'tool');
+  }
+  if (value.type === 'phase-started') {
+    pendingOptimisticMessage = undefined;
+    if (assistant?.classList.contains('assistant-pending')) assistant.remove();
+    assistant = undefined; assistantText = ''; reasoningText = '';
+    assistant = addMessage('assistant'); assistant.classList.add('assistant-pending');
+    assistant.innerHTML = `<span class="pending-copy"><span class="mini-spinner" aria-hidden="true"></span><span>${value.phase.provider === 'local' ? 'Qwen' : 'Codex'} · ${escapeHtml(value.phase.label)}…</span></span>`;
+    addActivity(`Execution block ${value.index + 1}/${value.total}`, value.phase.label, 'tool');
+  }
   if (value.type === 'session') { activeSessionId = value.session.id; $('#chat-title').textContent = value.session.title; currentUsage = value.session.usage; renderUsage(currentUsage); void window.liminal.snapshot().then((snapshot) => { sessionsCache = snapshot.sessions; allSessionsCache = snapshot.allSessions; projectsCache = snapshot.projects; renderSessions(); renderProjectMenu(); }); }
   if (value.type === 'approval') {
+    approval.classList.remove('plan-confirmation');
     approval.hidden = false; approval.innerHTML = `<strong>Allow ${escapeHtml(value.request.permission)} for this launch?</strong><p>${escapeHtml(value.request.tool)} · ${escapeHtml(value.request.reason)}</p><div class="approval-actions"><button class="approve">Allow</button><button class="deny">Deny</button></div>`;
     if (value.request.tool === 'codex_quota_fallback') approval.innerHTML = `<strong>Codex no tiene cuota disponible</strong><p>¿Quieres continuar esta ejecución con Qwen o detenerla?</p><div class="approval-actions"><button class="approve">Continuar con Qwen</button><button class="deny">Detener</button></div>`;
     const decide = (approved: boolean) => {
@@ -462,7 +496,8 @@ const beginRun = async (objective: string, task?: string, showUser = true) => {
   lastRun = { objective, ...(task ? { task } : {}) };
   document.querySelectorAll('[data-retry-run]').forEach((button) => button.remove());
   setRunning(true);
-  autoFollow = true; const optimisticMessage = showUser ? addMessage('user', objective) : undefined; assistant = undefined; assistantText = ''; reasoningText = '';
+  autoFollow = true; const optimisticMessage = showUser ? addMessage('user', objective) : undefined; pendingOptimisticMessage = optimisticMessage; assistant = undefined; assistantText = ''; reasoningText = '';
+  if ($<HTMLSelectElement>('#mode').value === 'auto' && (objective.length >= 160 || objective.split(/\r?\n/).filter(Boolean).length >= 3)) { assistant = addMessage('assistant'); assistant.classList.add('assistant-pending'); assistant.innerHTML = '<span class="pending-copy"><span class="mini-spinner" aria-hidden="true"></span><span>Qwen está preparando el plan…</span></span>'; }
   if (showUser) { prompt.value = ''; resizePrompt(); }
   try { await window.liminal.startRun(objective, task); }
   catch (error) {

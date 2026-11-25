@@ -5,8 +5,9 @@ import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { configSchema, loadConfig, type LiminalConfig } from '@liminal/config';
 import { AgentEngine, createDefaultTools, RememberingApprovalHandler, SessionStore, ToolRegistry } from '@liminal/core';
 import { CodexCliProvider, LocalOpenAIProvider, type LocalContextInspection } from '@liminal/providers';
-import type { AgentEvent, ApprovalHandler, ApprovalRequest, ModelMode, QueuedRun, Session } from '@liminal/shared';
+import type { AgentEvent, ApprovalHandler, ApprovalRequest, ExecutionPhase, ModelMode, QueuedRun, Session } from '@liminal/shared';
 import type { DesktopEvent, DesktopSnapshot } from './contracts.js';
+import { groupExecutionPhases, needsModelPlan, parseExecutionPlan } from './planning.js';
 
 let mainWindow: BrowserWindow | undefined;
 let workspace = process.cwd();
@@ -24,6 +25,7 @@ let drainQueueAfterRun = true;
 let knownWorkspaces: string[] = [];
 let localInspection: LocalContextInspection = { ok: false, detail: 'Not checked yet' };
 const pendingApprovals = new Map<string, (approved: boolean) => void>();
+const pendingRunPlans = new Map<string, (phases?: ExecutionPhase[]) => void>();
 
 app.setAppUserModelId('dev.liminal.desktop');
 
@@ -84,11 +86,16 @@ const denyPendingApprovals = (): void => {
   for (const resolve of pendingApprovals.values()) resolve(false);
   pendingApprovals.clear();
 };
+const cancelPendingRunPlans = (): void => {
+  for (const resolve of pendingRunPlans.values()) resolve(undefined);
+  pendingRunPlans.clear();
+};
 
 const stopActiveRun = async (drainQueue = false): Promise<void> => {
   drainQueueAfterRun = drainQueue;
   activeRun?.abort();
   denyPendingApprovals();
+  cancelPendingRunPlans();
   await activeRunTask;
   drainQueueAfterRun = true;
 };
@@ -106,6 +113,36 @@ const localProvider = (timeoutMs?: number) => new LocalOpenAIProvider({
   timeoutMs: timeoutMs ?? config.model.local.requestTimeoutMs,
   ...(config.logging.providerDebug.enabled ? { debugTrace: { directory: path.resolve(workspace, config.logging.providerDebug.directory) } } : {}),
 });
+
+const proposeExecutionPlan = async (objective: string, signal: AbortSignal): Promise<{ phases: ExecutionPhase[]; reason: string }> => {
+  const started = Date.now();
+  const planner = new LocalOpenAIProvider({ ...config.model.local, enableThinking: false, maxTokens: 1_200, timeoutMs: config.model.local.requestTimeoutMs });
+  const result = await planner.generate({ workspace, signal, messages: [
+    { id: 'routing-system', role: 'system', createdAt: new Date().toISOString(), content: `You route phases of a coding task between two providers. Local Qwen is best for repository inspection, planning, summarization, and routine verification. Cloud Codex is best for complex implementation, difficult debugging, broad refactors, and final code review. Use 2 to 4 concrete sequential phases; avoid unnecessary model switching. Return JSON only: {"reason":"one concise sentence","phases":[{"id":"inspect","label":"short user-facing label","instruction":"specific phase objective","provider":"local|cloud"}]}. Never grant permissions or include markdown.` },
+    { id: 'routing-user', role: 'user', createdAt: new Date().toISOString(), content: `Cloud enabled: ${config.model.cloud.enabled ? 'yes' : 'no'}\nTask:\n${objective}` },
+  ] });
+  if (activeSession) {
+    activeSession.usage.localRequests++;
+    activeSession.usage.localDurationMs += Date.now() - started;
+    if (result.usage?.inputTokens !== undefined) activeSession.usage.localTokens.inputTokens = (activeSession.usage.localTokens.inputTokens ?? 0) + result.usage.inputTokens;
+    if (result.usage?.outputTokens !== undefined) activeSession.usage.localTokens.outputTokens = (activeSession.usage.localTokens.outputTokens ?? 0) + result.usage.outputTokens;
+    if (result.usage?.totalTokens !== undefined) activeSession.usage.localTokens.totalTokens = (activeSession.usage.localTokens.totalTokens ?? 0) + result.usage.totalTokens;
+  }
+  const parsed = parseExecutionPlan(result.content);
+  const cloudAvailable = config.model.cloud.enabled && config.permissions.cloud !== 'deny';
+  return { phases: parsed.phases.map((phase) => cloudAvailable ? phase : { ...phase, provider: 'local' as const }), reason: parsed.reason };
+};
+
+const confirmExecutionPlan = (plan: { phases: ExecutionPhase[]; reason: string }, signal: AbortSignal): Promise<ExecutionPhase[] | undefined> => {
+  const id = randomUUID();
+  send({ type: 'run-plan', id, phases: plan.phases, reason: plan.reason });
+  return new Promise((resolve) => {
+    const finish = (phases?: ExecutionPhase[]) => { signal.removeEventListener('abort', cancel); pendingRunPlans.delete(id); resolve(phases); };
+    const cancel = () => finish(undefined);
+    pendingRunPlans.set(id, finish);
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+};
 
 const initialize = async (nextWorkspace: string, selected = true): Promise<void> => {
   const generation = ++runtimeGeneration;
@@ -243,9 +280,47 @@ const launchRun = (run: QueuedRun, fromQueue = false): void => {
   activeRun = new AbortController();
   send({ type: 'run-state', running: true });
   if (fromQueue) send({ type: 'queued-run-started', run });
-  activeRunTask = engine.run(run.objective, { session: activeSession!, workspace, signal: activeRun.signal, ...(run.task ? { task: run.task } : {}) })
-    .then(({ session }) => { if (generation === runtimeGeneration) { activeSession = session; send({ type: 'session', session }); } })
-    .catch((error) => { if (generation === runtimeGeneration) send({ type: 'agent', event: { type: 'error', message: error instanceof Error ? error.message : String(error), recoverable: true } }); })
+  activeRunTask = (async () => {
+    let phases: ExecutionPhase[] | undefined;
+    if (engine.getMode() === 'auto' && needsModelPlan(run.objective, run.task)) {
+      let proposed: { phases: ExecutionPhase[]; reason: string };
+      try { proposed = await proposeExecutionPlan(run.objective, activeRun!.signal); }
+      catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') throw error;
+        throw new Error(`Qwen could not prepare the execution plan. ${error instanceof Error ? error.message : String(error)}`);
+      }
+      phases = await confirmExecutionPlan(proposed, activeRun!.signal);
+      if (!phases) {
+        if (activeSession && !activeSession.messages.length && !(activeSession.queuedRuns?.length)) { await sessions.delete(activeSession.id).catch(() => undefined); activeSession = undefined; }
+        send({ type: 'run-plan-cancelled' }); return;
+      }
+    }
+    if (!phases) {
+      const result = await engine.run(run.objective, { session: activeSession!, workspace, signal: activeRun!.signal, ...(run.task ? { task: run.task } : {}) });
+      activeSession = result.session;
+      return;
+    }
+    const blocks = groupExecutionPhases(phases);
+    for (let index = 0; index < blocks.length; index++) {
+      const block = blocks[index]!;
+      if (activeRun!.signal.aborted) throw new DOMException('Agent run cancelled', 'AbortError');
+      const visiblePhase: ExecutionPhase = { id: `block-${index + 1}`, label: block.label, instruction: block.instruction, provider: block.provider };
+      send({ type: 'phase-started', phase: visiblePhase, index, total: blocks.length });
+      const result = await engine.run(run.objective, {
+        session: activeSession!, workspace, signal: activeRun!.signal, provider: block.provider,
+        recordObjective: index === 0, phase: { label: block.label, instruction: block.instruction },
+        ...(run.task ? { task: run.task } : {}),
+      });
+      activeSession = result.session;
+    }
+  })()
+    .then(() => { if (generation === runtimeGeneration && activeSession) send({ type: 'session', session: activeSession }); })
+    .catch(async (error) => {
+      if (generation !== runtimeGeneration) return;
+      if (error instanceof Error && error.name === 'AbortError') { send({ type: 'run-plan-cancelled' }); return; }
+      if (activeSession && !activeSession.messages.length && !(activeSession.queuedRuns?.length)) { await sessions.delete(activeSession.id).catch(() => undefined); activeSession = undefined; }
+      send({ type: 'agent', event: { type: 'error', message: error instanceof Error ? error.message : String(error), recoverable: true } });
+    })
     .finally(async () => {
       if (generation !== runtimeGeneration) return;
       activeRun = undefined; activeRunTask = undefined;
@@ -286,6 +361,23 @@ ipcMain.handle('liminal:approval-resolve', (_event, value: unknown) => {
   if (typeof parsed?.id !== 'string' || typeof parsed.approved !== 'boolean') throw new Error('Invalid approval decision');
   pendingApprovals.get(parsed.id)?.(parsed.approved);
   pendingApprovals.delete(parsed.id);
+});
+ipcMain.handle('liminal:run-plan-resolve', (_event, value: unknown) => {
+  const parsed = value as { id?: unknown; phases?: unknown };
+  if (typeof parsed?.id !== 'string') throw new Error('Invalid plan decision');
+  const resolve = pendingRunPlans.get(parsed.id);
+  if (!resolve) return;
+  if (parsed.phases === undefined) { resolve(undefined); return; }
+  if (!Array.isArray(parsed.phases)) throw new Error('Invalid execution plan');
+  const phases = parsed.phases.map((phase, index) => {
+    const item = phase as ExecutionPhase;
+    if (typeof item.id !== 'string' || typeof item.label !== 'string' || typeof item.instruction !== 'string' || (item.provider !== 'local' && item.provider !== 'cloud')) throw new Error(`Invalid execution phase ${index + 1}`);
+    if (item.provider === 'cloud' && (!config.model.cloud.enabled || config.permissions.cloud === 'deny')) throw new Error('Codex is disabled or denied in settings');
+    return { id: item.id.slice(0, 40), label: item.label.slice(0, 100), instruction: item.instruction.slice(0, 800), provider: item.provider };
+  });
+  if (phases.length < 2 || phases.length > 4) throw new Error('Execution plan must contain 2 to 4 phases');
+  if (phases.some((phase) => phase.provider === 'cloud')) approvals.grant('cloud');
+  resolve(phases);
 });
 ipcMain.handle('liminal:permissions-clear', async () => { approvals.clear(); return snapshot(); });
 ipcMain.handle('liminal:local-test', async (_event, value: unknown) => {

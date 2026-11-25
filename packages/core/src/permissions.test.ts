@@ -33,4 +33,13 @@ describe('RememberingApprovalHandler', () => {
     expect(calls).toBe(2);
     expect(approvals.isApproved('cloud')).toBe(false);
   });
+
+  it('accepts an explicit permission granted by a higher-level confirmation', async () => {
+    let calls = 0;
+    const approvals = new RememberingApprovalHandler({ approve: async () => { calls++; return true; } });
+    approvals.grant('cloud');
+    await expect(approvals.approve(request('cloud', 'cloud_handoff'))).resolves.toBe(true);
+    expect(calls).toBe(0);
+    expect(approvals.granted()).toContain('cloud');
+  });
 });

@@ -212,6 +212,9 @@ Rejected as primary fixes for this phase: artificial thinking-token limits, repe
 
 ## Progress log
 
+- 2026-11-25: Desktop Auto mode now asks Qwen for a dynamic bounded, no-tools/no-thinking execution plan on substantive tasks, pauses for an editable per-phase Local/Cloud confirmation, and runs confirmed phases sequentially in one durable session. Accepting any Cloud phase grants Codex permission for the launch without asking twice; explicit deny still wins. Forced Local and Cloud modes bypass planning.
+- 2026-11-25: Consecutive phases assigned to the same provider are collapsed into a single execution block, so an all-Qwen plan uses one agent loop rather than restarting Qwen per phase. Memory updates and prompt-prefix changes now occur only at real provider boundaries.
+
 - 2026-11-24: Local provider outages now stop in both local and auto modes without cloud fallback. Auto mode gained transparent ordered task routes with configurable keywords and local/cloud assignments.
 - 2026-11-24: Expanded Electron with validated per-project settings, model health, manual and automatic task routing, workspace files, diff/status, usage, session management, Markdown output, timed reasoning disclosures, and context-compaction disclosures.
 

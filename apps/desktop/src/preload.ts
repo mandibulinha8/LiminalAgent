@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { DesktopEvent, DesktopSnapshot, WorkspaceInspection } from './contracts.js';
 import type { LiminalConfig } from '@liminal/config';
-import type { ModelMode } from '@liminal/shared';
+import type { ExecutionPhase, ModelMode } from '@liminal/shared';
 
 const api = {
   snapshot: (): Promise<DesktopSnapshot> => ipcRenderer.invoke('liminal:snapshot'),
@@ -14,6 +14,7 @@ const api = {
   cancelRun: (): Promise<void> => ipcRenderer.invoke('liminal:run-cancel'),
   setMode: (mode: ModelMode): Promise<ModelMode> => ipcRenderer.invoke('liminal:mode-set', mode),
   resolveApproval: (id: string, approved: boolean): Promise<void> => ipcRenderer.invoke('liminal:approval-resolve', { id, approved }),
+  resolveRunPlan: (id: string, phases?: ExecutionPhase[]): Promise<void> => ipcRenderer.invoke('liminal:run-plan-resolve', { id, phases }),
   clearPermissions: (): Promise<DesktopSnapshot> => ipcRenderer.invoke('liminal:permissions-clear'),
   inspectWorkspace: (): Promise<WorkspaceInspection> => ipcRenderer.invoke('liminal:workspace-inspect'),
   readWorkspaceFile: (path: string): Promise<string> => ipcRenderer.invoke('liminal:file-read', path),

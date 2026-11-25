@@ -129,6 +129,23 @@ describe('AgentEngine', () => {
     expect(events.find((event) => event.type === 'execution-plan')?.phases).toHaveLength(3);
   });
 
+  it('honors confirmed phase providers while sharing one session', async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-confirmed-plan-'));
+    const config = defaultConfig(); config.model.mode = 'auto'; config.routing.requireApprovalBeforeCloud = false; config.permissions.cloud = 'allow';
+    const approvals = { approve: async () => true };
+    const local = new QueueProvider('local', [{ content: 'Inspection findings', toolCalls: [] }]);
+    const cloud = new QueueProvider('cloud', [{ content: 'Implementation complete', toolCalls: [] }]);
+    const events: any[] = [];
+    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
+    const first = await engine.run('Build the feature', { workspace, provider: 'local', phase: { label: 'Inspect', instruction: 'Inspect relevant files' } });
+    const second = await engine.run('Build the feature', { workspace, session: first.session, provider: 'cloud', recordObjective: false, phase: { label: 'Implement', instruction: 'Implement from the findings' } });
+    expect(second.result).toBe('Implementation complete');
+    expect(local.requests).toHaveLength(1); expect(cloud.requests).toHaveLength(1);
+    expect(second.session.messages.filter((item) => item.role === 'user')).toHaveLength(1);
+    expect(second.session.messages.filter((item) => item.metadata?.['kind'] === 'execution-phase')).toHaveLength(2);
+    expect(events.some((event) => event.type === 'execution-plan')).toBe(false);
+  });
+
   it('uses Qwen for conceptual design and passes its brief to Codex for implementation in auto mode', async () => {
     const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-hybrid-design-'));
     const config = defaultConfig(); config.model.mode = 'auto'; config.routing.requireApprovalBeforeCloud = false; config.permissions.cloud = 'allow';

@@ -156,6 +156,13 @@ export interface QueuedRun {
   createdAt: string;
 }
 
+export interface ExecutionPhase {
+  id: string;
+  label: string;
+  instruction: string;
+  provider: ProviderKind;
+}
+
 export interface Session {
   schemaVersion: 1;
   id: string;
