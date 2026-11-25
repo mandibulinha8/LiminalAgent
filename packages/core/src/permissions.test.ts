@@ -24,4 +24,13 @@ describe('RememberingApprovalHandler', () => {
     approvals.clear();
     expect(approvals.isApproved('cloud')).toBe(false);
   });
+
+  it('asks every time for explicitly one-off decisions', async () => {
+    let calls = 0;
+    const approvals = new RememberingApprovalHandler({ approve: async () => { calls++; return true; } });
+    await approvals.approve({ ...request('cloud', 'codex_quota_fallback'), remember: false });
+    await approvals.approve({ ...request('cloud', 'codex_quota_fallback'), remember: false });
+    expect(calls).toBe(2);
+    expect(approvals.isApproved('cloud')).toBe(false);
+  });
 });

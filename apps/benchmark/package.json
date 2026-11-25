@@ -1,0 +1,12 @@
+{
+  "name": "@liminal/benchmark",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@liminal/config": "workspace:*",
+    "@liminal/core": "workspace:*",
+    "@liminal/providers": "workspace:*",
+    "@liminal/shared": "workspace:*"
+  }
+}

@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { existsSync, readdirSync } from 'node:fs';
+import path from 'node:path';
 import type { CloudHandoff, GenerationRequest, GenerationResult, ModelProvider, ProviderEvent } from '@liminal/shared';
 
 export interface CodexProviderOptions {
@@ -14,21 +16,71 @@ const renderHandoff = (handoff: CloudHandoff | undefined, messages: GenerationRe
   return [
     '# Objective', handoff.objective,
     '# Project', handoff.project,
+    '# Compacted shared context', handoff.summary || '(no compacted context yet)',
+    '# Recent conversation', handoff.conversation?.join('\n\n') || '(no prior conversation)',
     '# Relevant files', handoff.relevantFiles.join('\n') || '(none identified)',
     '# Work already completed', handoff.completedWork.join('\n') || '(none)',
     '# Current git diff', handoff.gitDiff || '(no diff)',
     '# Errors', handoff.errors.join('\n') || '(none)',
     '# Verification', handoff.verification.join('\n') || '(not run)',
     '# Unresolved problem', handoff.unresolvedProblem,
-    '# Instructions', 'Work in the current workspace. Solve only the unresolved objective, verify your changes, and return a concise result.',
+    '# Instructions', 'Answer the current objective directly. Use the recent conversation only as context. Work in the current workspace when inspection or changes are needed, verify any changes, and return a concise result.',
   ].join('\n\n');
+};
+
+const windowsExecutable = (executable: string): string => executable.toLowerCase().endsWith('.exe') ? executable : `${executable}.exe`;
+
+const emitCodexTool = (event: any, onEvent?: (event: ProviderEvent) => void): void => {
+  if (event?.type !== 'item.completed' || !event.item) return;
+  const item = event.item;
+  if (item.type === 'command_execution') {
+    const exitCode = typeof item.exit_code === 'number' ? item.exit_code : undefined;
+    onEvent?.({ type: 'provider-tool', name: 'run_command', input: { command: item.command ?? '' }, output: String(item.aggregated_output ?? item.output ?? ''), ok: item.status !== 'failed' && (exitCode === undefined || exitCode === 0) });
+  } else if (item.type === 'file_change') {
+    onEvent?.({ type: 'provider-tool', name: 'edit_file', input: item.changes ?? item.files ?? {}, output: String(item.output ?? item.status ?? 'File changes applied'), ok: item.status !== 'failed' });
+  } else if (item.type === 'mcp_tool_call') {
+    onEvent?.({ type: 'provider-tool', name: String(item.tool ?? item.name ?? 'mcp_tool'), input: item.arguments ?? item.input ?? {}, output: String(item.result ?? item.output ?? item.error ?? ''), ok: item.status !== 'failed' && !item.error });
+  } else if (item.type === 'web_search') {
+    onEvent?.({ type: 'provider-tool', name: 'web_search', input: { query: item.query ?? '' }, output: String(item.output ?? item.status ?? 'Search completed'), ok: item.status !== 'failed' });
+  }
+};
+
+/** Resolve editor-bundled Codex on Windows, whose directory is often absent from Electron's PATH. */
+export const resolveCodexExecutable = (executable: string, environment: NodeJS.ProcessEnv = process.env): string => {
+  if (process.platform !== 'win32' || /[\\/]/.test(executable)) return executable;
+  const fileName = windowsExecutable(executable);
+  for (const directory of (environment.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(directory.replace(/^"|"$/g, ''), fileName);
+    if (existsSync(candidate)) return candidate;
+  }
+  if (executable.toLowerCase() !== 'codex') return executable;
+  const home = environment.USERPROFILE;
+  if (!home) return executable;
+  const architecture = process.arch === 'arm64' ? 'windows-arm64' : 'windows-x86_64';
+  const extensionRoots = ['.vscode/extensions', '.vscode-insiders/extensions', '.cursor/extensions'];
+  for (const relativeRoot of extensionRoots) {
+    const root = path.join(home, relativeRoot);
+    if (!existsSync(root)) continue;
+    const extensions = readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith('openai.chatgpt-'))
+      .map((entry) => entry.name)
+      .sort((left, right) => right.localeCompare(left, undefined, { numeric: true }));
+    for (const extension of extensions) {
+      const candidate = path.join(root, extension, 'bin', architecture, 'codex.exe');
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return executable;
 };
 
 export class CodexCliProvider implements ModelProvider {
   readonly id = 'codex-cli';
   readonly kind = 'cloud' as const;
   readonly capabilities = { streaming: true, toolCalling: false, usage: true };
-  constructor(private readonly options: CodexProviderOptions) {}
+  private readonly executable: string;
+  constructor(private readonly options: CodexProviderOptions) {
+    this.executable = resolveCodexExecutable(options.executable);
+  }
 
   async healthCheck(): Promise<{ ok: boolean; detail?: string }> {
     try {
@@ -44,8 +96,9 @@ export class CodexCliProvider implements ModelProvider {
     const result = await this.run(args, renderHandoff(request.handoff, request.messages), request.workspace, request.signal, (line) => {
       try {
         const event = JSON.parse(line) as any;
+        emitCodexTool(event, onEvent);
         const text = event.item?.type === 'agent_message' ? event.item.text : event.type === 'agent_message' ? event.text : undefined;
-        if (typeof text === 'string' && text) onEvent?.({ type: 'text-delta', delta: text });
+        if (typeof text === 'string' && text) onEvent?.({ type: 'progress', message: text });
       } catch { /* stderr and non-JSON lines are captured for diagnostics */ }
     });
     if (result.code !== 0) throw new Error(`Codex CLI exited with ${result.code}: ${result.stderr.slice(-4000) || result.stdout.slice(-4000)}`);
@@ -72,12 +125,18 @@ export class CodexCliProvider implements ModelProvider {
 
   private run(args: string[], stdin: string | undefined, cwd: string, signal?: AbortSignal, onLine?: (line: string) => void): Promise<{ code: number; stdout: string; stderr: string }> {
     return new Promise((resolve, reject) => {
-      const child = spawn(this.options.executable, args, { cwd, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn(this.executable, args, { cwd, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       let stdout = '', stderr = '', lineBuffer = '';
       const timer = setTimeout(() => { child.kill(); reject(new Error(`Codex CLI timed out after ${this.options.timeoutMs}ms`)); }, this.options.timeoutMs);
       const abort = () => { child.kill(); reject(new DOMException('Cloud generation cancelled', 'AbortError')); };
       signal?.addEventListener('abort', abort, { once: true });
-      child.on('error', (error) => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(error); });
+      child.on('error', (error) => {
+        clearTimeout(timer); signal?.removeEventListener('abort', abort);
+        const detail = (error as NodeJS.ErrnoException).code === 'ENOENT'
+          ? `Codex executable not found: ${this.options.executable}. Install Codex or set an absolute executable path in Settings.`
+          : error.message;
+        reject(new Error(detail, { cause: error }));
+      });
       child.stdout.on('data', (data: Buffer) => {
         const value = data.toString(); stdout += value; lineBuffer += value;
         const lines = lineBuffer.split(/\r?\n/); lineBuffer = lines.pop() ?? '';

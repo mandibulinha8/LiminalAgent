@@ -5,22 +5,75 @@
       "baseUrl": "http://localhost:8080/v1",
       "model": "qwen-local",
       "contextSize": 150000,
-      "temperature": 0.2,
-      "maxTokens": 10000,
-      "enableThinking": true
+      "autoDetectContextSize": true,
+      "autoDetectTemperature": true,
+      "temperature": 0.7,
+      "maxTokens": 0,
+      "requestTimeoutMs": 300000,
+      "enableThinking": true,
+      "reasoningEffort": "balanced"
     },
-    "cloud": { "provider": "codex", "executable": "codex" }
+    "cloud": { "enabled": true, "provider": "codex", "executable": "codex" }
   },
   "routing": {
     "maxLocalAttempts": 2,
+    "maxToolIterations": 20,
     "autoEscalation": true,
-    "requireApprovalBeforeCloud": true
+    "requireApprovalBeforeCloud": true,
+    "escalateOnProviderFailure": false,
+    "taskRouting": {
+      "enabled": true,
+      "defaultTask": "implementation",
+      "defaultProvider": "local",
+      "tasks": [
+        {
+          "id": "complex-implementation",
+          "provider": "cloud",
+          "keywords": ["migrate", "migration", "security", "concurrency", "rewrite", "full redesign", "complex architecture"]
+        },
+        {
+          "id": "planning",
+          "provider": "local",
+          "keywords": ["plan", "planifica", "arquitectura", "architecture", "estrategia", "strategy"]
+        },
+        {
+          "id": "design",
+          "provider": "local",
+          "keywords": ["design", "diseña", "diseño", "ux", "ui", "interfaz"]
+        },
+        {
+          "id": "verification",
+          "provider": "local",
+          "keywords": ["verify", "verifica", "test", "prueba", "validate", "valida"]
+        },
+        {
+          "id": "review",
+          "provider": "cloud",
+          "keywords": ["review", "revisa", "audit", "audita", "critique"]
+        },
+        {
+          "id": "implementation",
+          "provider": "local",
+          "keywords": ["implement", "implementa", "fix", "corrige", "build", "crea", "refactor"]
+        }
+      ]
+    }
   },
   "permissions": {
     "read": "allow",
-    "fileEdits": "ask",
-    "shell": "ask",
+    "fileEdits": "allow",
+    "shell": "allow",
     "git": "allow",
     "cloud": "ask"
+  },
+  "context": {
+    "maxToolOutputCharacters": 20000
+  },
+  "logging": {
+    "level": "warn",
+    "providerDebug": {
+      "enabled": false,
+      "directory": ".liminal/debug"
+    }
   }
 }

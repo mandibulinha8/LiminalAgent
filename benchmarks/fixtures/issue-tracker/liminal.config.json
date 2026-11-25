@@ -1,0 +1,16 @@
+{
+  "model": {
+    "mode": "local",
+    "local": {
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "model": "qwen-local",
+      "autoDetectContextSize": true,
+      "autoDetectTemperature": true,
+      "maxTokens": 0,
+      "enableThinking": true,
+      "reasoningEffort": "balanced"
+    }
+  },
+  "routing": { "maxToolIterations": 40 },
+  "permissions": { "read": "allow", "fileEdits": "allow", "shell": "allow", "git": "allow", "cloud": "deny" }
+}

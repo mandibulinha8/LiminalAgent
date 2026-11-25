@@ -1,0 +1,34 @@
+appId: dev.liminal.desktop
+productName: Liminal
+copyright: Copyright © 2026 Liminal
+electronVersion: 45.4.1
+asar: true
+npmRebuild: false
+
+directories:
+  output: ../../../release/desktop
+
+files:
+  - "**/*"
+
+win:
+  executableName: Liminal
+  icon: assets/liminalsmall.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: "Liminal-${version}-${arch}-setup.${ext}"
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Liminal
+
+portable:
+  artifactName: "Liminal-${version}-${arch}-portable.${ext}"

@@ -2,7 +2,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { CodexCliProvider } from './codex.js';
+import { CodexCliProvider, resolveCodexExecutable } from './codex.js';
 
 async function fakeScript(source: string): Promise<string> {
   const directory = await mkdtemp(path.join(tmpdir(), 'liminal-codex-'));
@@ -12,6 +12,10 @@ async function fakeScript(source: string): Promise<string> {
 }
 
 describe('CodexCliProvider', () => {
+  it('preserves explicit executable paths', () => {
+    expect(resolveCodexExecutable(process.execPath)).toBe(process.execPath);
+  });
+
   it('uses JSONL output and captures final text and reported usage', async () => {
     const script = await fakeScript(`
       let prompt = '';
@@ -19,19 +23,22 @@ describe('CodexCliProvider', () => {
       process.stdin.on('data', chunk => prompt += chunk);
       process.stdin.on('end', () => {
         if (!process.argv.includes('exec') || !prompt.includes('# Objective')) process.exit(2);
+        console.log(JSON.stringify({type:'item.completed',item:{type:'command_execution',command:'npm test',aggregated_output:'all pass',exit_code:0,status:'completed'}}));
         console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'cloud result'}}));
         console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:11,output_tokens:7,total_tokens:18}}));
       });
     `);
     const provider = new CodexCliProvider({ executable: process.execPath, prefixArgs: [script], timeoutMs: 2_000 });
-    const deltas: string[] = [];
+    const progress: string[] = [];
+    const tools: string[] = [];
     const result = await provider.generate({
       workspace: process.cwd(), messages: [],
       handoff: { objective: 'fix it', project: 'test', relevantFiles: [], completedWork: [], gitDiff: '', errors: [], verification: [], unresolvedProblem: 'bug' },
-    }, (event) => { if (event.type === 'text-delta') deltas.push(event.delta); });
+    }, (event) => { if (event.type === 'progress') progress.push(event.message); if (event.type === 'provider-tool') tools.push(`${event.name}:${event.output}:${event.ok}`); });
     expect(result.content).toBe('cloud result');
     expect(result.usage?.totalTokens).toBe(18);
-    expect(deltas).toEqual(['cloud result']);
+    expect(progress).toEqual(['cloud result']);
+    expect(tools).toEqual(['run_command:all pass:true']);
   });
 
   it('reports non-zero exits and supports cancellation', async () => {

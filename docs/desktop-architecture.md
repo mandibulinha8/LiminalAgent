@@ -1,6 +1,6 @@
-# Future Electron desktop architecture
+# Electron desktop architecture
 
-Status: design only. Do not add Electron dependencies until the terminal agent is stable and the desktop phase is explicitly approved.
+Status: first functional vertical slice implemented after explicit desktop approval. Electron remains a separate application boundary and does not enter the CLI artifact.
 
 ## Goals
 

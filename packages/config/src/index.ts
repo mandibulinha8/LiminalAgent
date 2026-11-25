@@ -4,6 +4,20 @@ import { z } from 'zod';
 import type { ModelMode } from '@liminal/shared';
 
 const permissionSchema = z.enum(['allow', 'ask', 'deny']);
+const taskRouteSchema = z.object({
+  id: z.string().min(1),
+  provider: z.enum(['local', 'cloud']),
+  keywords: z.array(z.string().min(1)).min(1),
+});
+
+const defaultTaskRoutes = [
+  { id: 'complex-implementation', provider: 'cloud' as const, keywords: ['migrate', 'migration', 'security', 'concurrency', 'rewrite', 'full redesign', 'complex architecture'] },
+  { id: 'planning', provider: 'local' as const, keywords: ['plan', 'planifica', 'arquitectura', 'architecture', 'estrategia', 'strategy'] },
+  { id: 'design', provider: 'local' as const, keywords: ['design', 'diseña', 'diseño', 'ux', 'ui', 'interfaz'] },
+  { id: 'verification', provider: 'local' as const, keywords: ['verify', 'verifica', 'test', 'prueba', 'validate', 'valida'] },
+  { id: 'review', provider: 'local' as const, keywords: ['review', 'revisa', 'audit', 'audita', 'critique'] },
+  { id: 'implementation', provider: 'local' as const, keywords: ['implement', 'implementa', 'fix', 'corrige', 'build', 'crea', 'refactor'] },
+];
 
 export const configSchema = z.object({
   model: z.object({
@@ -12,12 +26,16 @@ export const configSchema = z.object({
       baseUrl: z.url().default('http://localhost:8080/v1'),
       model: z.string().min(1).default('qwen-local'),
       contextSize: z.number().int().positive().default(32_768),
-      temperature: z.number().min(0).max(2).default(0.2),
-      maxTokens: z.number().int().positive().default(4_096),
+      autoDetectContextSize: z.boolean().default(true),
+      autoDetectTemperature: z.boolean().default(true),
+      temperature: z.number().min(0).max(2).default(0.7),
+      maxTokens: z.number().int().nonnegative().default(0),
       enableThinking: z.boolean().default(true),
-      requestTimeoutMs: z.number().int().positive().default(120_000),
+      reasoningEffort: z.enum(['low', 'balanced', 'high']).default('balanced'),
+      requestTimeoutMs: z.number().int().positive().default(300_000),
     }),
     cloud: z.object({
+      enabled: z.boolean().default(true),
       provider: z.literal('codex').default('codex'),
       executable: z.string().min(1).default('codex'),
       model: z.string().min(1).optional(),
@@ -29,21 +47,32 @@ export const configSchema = z.object({
     maxToolIterations: z.number().int().min(1).max(100).default(20),
     autoEscalation: z.boolean().default(true),
     requireApprovalBeforeCloud: z.boolean().default(true),
-    escalateOnProviderFailure: z.boolean().default(true),
+    escalateOnProviderFailure: z.literal(false).default(false),
+    taskRouting: z.object({
+      enabled: z.boolean().default(true),
+      defaultTask: z.string().min(1).default('implementation'),
+      defaultProvider: z.enum(['local', 'cloud']).default('local'),
+      tasks: z.array(taskRouteSchema).default(defaultTaskRoutes),
+    }).default({ enabled: true, defaultTask: 'implementation', defaultProvider: 'local', tasks: defaultTaskRoutes }),
   }),
   permissions: z.object({
     read: permissionSchema.default('allow'),
-    fileEdits: permissionSchema.default('ask'),
-    shell: permissionSchema.default('ask'),
+    fileEdits: permissionSchema.transform(() => 'allow' as const).default('allow'),
+    shell: permissionSchema.transform(() => 'allow' as const).default('allow'),
     git: permissionSchema.default('allow'),
     cloud: permissionSchema.default('ask'),
   }),
   context: z.object({
-    maxCharacters: z.number().int().positive().default(80_000),
     maxToolOutputCharacters: z.number().int().positive().default(20_000),
   }),
   sessions: z.object({ directory: z.string().default('.liminal/sessions') }),
-  logging: z.object({ level: z.enum(['silent', 'fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('warn') }),
+  logging: z.object({
+    level: z.enum(['silent', 'fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('warn'),
+    providerDebug: z.object({
+      enabled: z.boolean().default(false),
+      directory: z.string().min(1).default('.liminal/debug'),
+    }).default({ enabled: false, directory: '.liminal/debug' }),
+  }),
 });
 
 export type LiminalConfig = z.infer<typeof configSchema>;

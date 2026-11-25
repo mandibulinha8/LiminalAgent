@@ -1,0 +1,9 @@
+{
+  "name": "liminal-benchmark-issue-tracker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:base": "node --test test/base.test.js",
+    "test": "node --test"
+  }
+}

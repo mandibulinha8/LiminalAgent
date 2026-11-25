@@ -10,9 +10,9 @@ export class RememberingApprovalHandler implements ApprovalHandler {
   clear(): void { this.approved.clear(); }
 
   async approve(request: ApprovalRequest): Promise<boolean> {
-    if (this.isApproved(request.permission)) return true;
+    if (request.remember !== false && this.isApproved(request.permission)) return true;
     const approved = await this.delegate.approve(request);
-    if (approved) this.approved.add(request.permission);
+    if (approved && request.remember !== false) this.approved.add(request.permission);
     return approved;
   }
 }

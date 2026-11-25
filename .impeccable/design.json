@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-11-24T00:34:20.7717731+01:00",
+  "generatedAt": "2026-11-24T07:14:00+01:00",
   "title": "Design System: Liminal",
   "extensions": {
     "colorMeta": {
@@ -10,7 +10,9 @@
       "warning": { "role": "secondary", "displayName": "Decision Yellow", "canonical": "yellow", "tonalRamp": ["oklch(15% 0.12 95)", "oklch(26% 0.12 95)", "oklch(38% 0.12 95)", "oklch(50% 0.12 95)", "oklch(62% 0.12 95)", "oklch(74% 0.12 95)", "oklch(86% 0.12 95)", "oklch(95% 0.12 95)"] },
       "failure": { "role": "tertiary", "displayName": "Failure Red", "canonical": "red", "tonalRamp": ["oklch(15% 0.16 25)", "oklch(26% 0.16 25)", "oklch(38% 0.16 25)", "oklch(50% 0.16 25)", "oklch(62% 0.16 25)", "oklch(74% 0.16 25)", "oklch(86% 0.16 25)", "oklch(95% 0.16 25)"] },
       "secondary": { "role": "neutral", "displayName": "Secondary Gray", "canonical": "gray", "tonalRamp": ["oklch(15% 0 0)", "oklch(26% 0 0)", "oklch(38% 0 0)", "oklch(50% 0 0)", "oklch(62% 0 0)", "oklch(74% 0 0)", "oklch(86% 0 0)", "oklch(95% 0 0)"] },
-      "input": { "role": "neutral", "displayName": "Active White", "canonical": "white", "tonalRamp": ["oklch(15% 0 0)", "oklch(26% 0 0)", "oklch(38% 0 0)", "oklch(50% 0 0)", "oklch(62% 0 0)", "oklch(74% 0 0)", "oklch(86% 0 0)", "oklch(95% 0 0)"] }
+      "input": { "role": "neutral", "displayName": "Active White", "canonical": "white", "tonalRamp": ["oklch(15% 0 0)", "oklch(26% 0 0)", "oklch(38% 0 0)", "oklch(50% 0 0)", "oklch(62% 0 0)", "oklch(74% 0 0)", "oklch(86% 0 0)", "oklch(95% 0 0)"] },
+      "desktop-canvas": { "role": "neutral", "displayName": "Warm Canvas", "canonical": "#f7f6f2", "tonalRamp": ["#25241f", "#4d4b44", "#67645d", "#8d8980", "#c9c6bc", "#dedcd4", "#efeee9", "#fffefa"] },
+      "desktop-local": { "role": "primary", "displayName": "Local Teal", "canonical": "#286e65", "tonalRamp": ["oklch(20% 0.06 180)", "oklch(30% 0.07 180)", "oklch(40% 0.08 180)", "oklch(50% 0.09 180)", "oklch(60% 0.08 180)", "oklch(72% 0.06 180)", "oklch(85% 0.04 180)", "#dcebe6"] }
     },
     "typographyMeta": {
       "body": { "displayName": "Terminal Monospace", "purpose": "Carries headers, trace content, telemetry, help, and input in aligned character cells." }
@@ -25,7 +27,9 @@
       { "name": "compact-title", "value": "20ch" },
       { "name": "workspace-detail", "value": "72ch" },
       { "name": "session-detail", "value": "100ch" },
-      { "name": "minimum-full-frame", "value": "4 rows" }
+      { "name": "minimum-full-frame", "value": "4 rows" },
+      { "name": "desktop-activity-drawer", "value": "1080px" },
+      { "name": "desktop-single-plane", "value": "760px" }
     ]
   },
   "components": [
@@ -81,6 +85,20 @@
       "description": "Names a permission category and its current-launch scope, defaults to denial, and remembers only acceptance while policy denials remain authoritative.",
       "html": "<div class=\"ds-approval\" role=\"textbox\" aria-label=\"Approval response\"> ALLOW write FOR THIS LAUNCH? y/N</div><div class=\"ds-approval-status\">[status] permissions write, shell</div>",
       "css": ".ds-approval, .ds-approval-status { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; white-space: nowrap; overflow: hidden; } .ds-approval { color: white; } .ds-approval-status { color: gray; margin-top: 1em; } .ds-approval:focus-visible { outline: 1px solid yellow; outline-offset: 1px; }"
+    },
+    {
+      "name": "Desktop Composer",
+      "kind": "input",
+      "description": "Anchors the active task with routing state and a send or cancel action.",
+      "html": "<div class=\"ds-desktop-composer\"><span>Ask Liminal to work in this project…</span><button aria-label=\"Send message\">↑</button></div>",
+      "css": ".ds-desktop-composer { display:flex; align-items:center; justify-content:space-between; padding:13px; border:1px solid #c9c6bc; border-radius:16px; background:#fff; color:#25241f; font-family:Aptos,Segoe UI,sans-serif; } .ds-desktop-composer:focus-within { outline:2px solid #286e65; outline-offset:2px; } .ds-desktop-composer button { background:#25241f; color:#fff; border:0; border-radius:9px; width:31px; height:31px; }"
+    },
+    {
+      "name": "Desktop Activity Rail",
+      "kind": "custom",
+      "description": "Keeps tool, routing, verification, and launch-permission state inspectable; converts to a drawer below 1080px.",
+      "html": "<aside class=\"ds-activity\"><strong>Activity</strong><p>Allowed this launch: write</p><div>read_file completed</div></aside>",
+      "css": ".ds-activity { width:300px; padding:18px; background:#f7f6f2; color:#25241f; font:12px Aptos,Segoe UI,sans-serif; border-left:1px solid #dedcd4; } .ds-activity p { padding:10px; border-radius:10px; background:#dcebe6; color:#315a54; }"
     }
   ],
   "narrative": {

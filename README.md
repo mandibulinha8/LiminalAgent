@@ -12,12 +12,12 @@ It is one agent with one conversation and shared state. Local and cloud models a
 - Supported non-interactive Codex CLI integration via `codex exec --json`
 - Read, write, targeted edit, directory, search, shell, and Git tools
 - Workspace path containment, bounded output, timeouts, cancellation, and approvals
-- Versioned local sessions, resume/list support, deterministic context compaction
+- Versioned local sessions, resume/list support, and incremental Qwen context compaction with explicit retry or approved Codex recovery
 - Separate local/cloud request, duration, escalation, and reported-token accounting
 - Typed core events with no terminal dependency, ready for future UI adapters
 - Opt-in portable ANSI TUI with a full-screen trace, keyboard navigation, protected approvals, highlighted diffs, and live context/usage rails
 
-The full-screen TUI is a shipped post-MVP enhancement and remains opt-in. Electron is still a future adapter and is not part of the current dependency graph.
+The full-screen TUI remains opt-in. A desktop preview now ships as a separate Electron application, reusing the same engine and sessions without adding Electron to the CLI artifact.
 
 ## Requirements
 
@@ -82,11 +82,30 @@ Ctrl+C cancels an active run. `/clear` starts a new conversation while retaining
 
 Start a llama.cpp server with an instruction-tuned model whose chat template supports tool/function calling. Its default endpoint is expected at `http://localhost:8080/v1` and the default configured model name is `qwen-local`.
 
-Copy `liminal.config.example.json` to `liminal.config.json` and adjust the local model name, endpoint, context size, and generation settings. Configuration is validated at startup. An alternative file can be supplied with `--config`.
+Copy `liminal.config.example.json` to `liminal.config.json` and adjust the local model name, endpoint, context size, and generation settings. Liminal detects the active llama.cpp context from `/props` or `/v1/models` by default. It also reads `default_generation_settings.params.temperature` from `/props` and uses it instead of the `0.7` temperature fallback when `autoDetectTemperature` is enabled. Disable either automatic setting to use its manual value. Configuration is validated at startup. An alternative file can be supplied with `--config`.
 
 `enableThinking` defaults to `true` for stronger local-model performance. Liminal requests llama.cpp's `deepseek` reasoning response format, displays `reasoning_content` as a temporary `[thinking]` row in the full-screen TUI, and removes that row when the final answer starts. Reasoning is never persisted in the session or shown in the line-oriented transcript. Set it to `false` when lower latency matters more than deliberation.
 
 If a model/server combination does not implement OpenAI-compatible streamed `tool_calls`, Liminal can still stream prose but cannot complete tool-driven coding work. This is a model-template/server capability, not Qwen-specific behavior in the core.
+
+### Local-provider diagnostics
+
+To compare Liminal's exact llama.cpp exchange with another client, enable the opt-in provider trace in `liminal.config.json`:
+
+```json
+{
+  "logging": {
+    "providerDebug": {
+      "enabled": true,
+      "directory": ".liminal/debug"
+    }
+  }
+}
+```
+
+Each generation request creates one JSONL file containing the complete redacted request, HTTP response metadata, every incoming SSE chunk, stream errors, and the final assembled response. The directory is resolved relative to the active project. Authorization headers, API keys, tokens, cookies, passwords, and common credential-shaped strings are replaced with `[REDACTED]`.
+
+These traces still contain prompts, conversation text, tool schemas, tool arguments, model output, and potentially project source code. Keep the mode disabled for normal use, inspect traces before sharing them, and delete them when the investigation is complete.
 
 ## Routing and cloud privacy
 
@@ -96,7 +115,21 @@ If a model/server combination does not implement OpenAI-compatible streamed `too
 
 Permission denials, missing programs, cancellation, and other environmental failures do not themselves justify escalation. A run cannot repeatedly alternate providers.
 
-The cloud handoff is deliberately bounded: objective, project name, relevant file names, completed tool summaries, current Git diff, errors, verification notes, and the unresolved problem. It does not include environment variables or the full conversation. Cloud approval is not implied by `--yes`; configure `permissions.cloud: "allow"` and `routing.requireApprovalBeforeCloud: false` only when unattended cloud execution is intentional.
+The cloud handoff is deliberately bounded: objective, project name, Qwen's redacted compacted summary, at most six recent user/assistant messages, relevant file names, completed tool summaries, current Git diff, errors, verification notes, and the unresolved problem. It does not include environment variables, hidden reasoning, or the full conversation. Cloud approval is not implied by `--yes`; configure `permissions.cloud: "allow"` and `routing.requireApprovalBeforeCloud: false` only when unattended cloud execution is intentional.
+
+### Task routing
+
+`local` always uses the configured local model and `cloud` always uses Codex. In `auto`, `routing.taskRouting` applies the first ordered task whose keyword appears in the objective. The built-in profiles are `planning`, `design`, `implementation`, `verification`, and `review`; their keywords and `local`/`cloud` assignment are ordinary configuration, not hidden model classification. If no task matches, `defaultTask` and `defaultProvider` apply. Provider-selection events include the matched task route.
+
+The desktop composer also exposes a task-profile selector. A manual profile wins over keyword matching, making exceptional routing decisions explicit. The ordered `complex-implementation` profile is checked first and demonstrates routing security, migration, concurrency, full-rewrite, and similarly named work to Codex; every keyword and assignment can be changed in Settings.
+
+The example configuration keeps most work local and demonstrates an explicit cloud assignment for review. Any cloud-selected task still follows the configured cloud approval policy.
+
+Local provider failures are terminal in both `local` and `auto`: Liminal distinguishes an offline Qwen server from a connection timeout, saves the session, and stops without starting Codex. The editable timeout only covers waiting for llama.cpp to accept a request; once response streaming begins, reasoning, tool calls, and answer generation have no time limit. Set local `maxTokens` to `0` to omit the hard output cap. `routing.escalateOnProviderFailure` is therefore fixed to `false`. Auto escalation remains available for eligible non-outage signals such as repeated no-progress output; environment and permission failures never trigger cloud routing.
+
+In Auto mode, interface-design work uses a deliberate hybrid route: Qwen produces a conceptual brief without implementation tools, then Codex receives that brief in the cloud handoff and owns implementation and verification. Forced Local and Cloud modes remain single-provider overrides.
+
+Desktop Settings also exposes `low`, `balanced`, and `high` reasoning effort for Qwen. This changes only local system-prompt guidance; it does not set a reasoning-token budget or truncate an active thought process.
 
 Codex runs with `--sandbox workspace-write` and `--ephemeral`. Authentication and quota are managed by the Codex CLI. Failures are reported without silently changing routing policy.
 
@@ -124,6 +157,29 @@ packages/shared      provider-independent contracts
 
 The core communicates through commands, ports, and typed events. It imports no terminal or Electron APIs.
 
+## Desktop application
+
+The Electron application reuses the same local-first engine and session files as the CLI while keeping filesystem, provider, and process access in the isolated main process. Start it from the project you want to work on, or choose another project from the sidebar:
+
+```bash
+pnpm desktop:dev
+```
+
+Build Windows desktop executables from Windows:
+
+```powershell
+pnpm desktop:package:win
+```
+
+The command writes an assisted NSIS installer and a portable x64 executable to `release/desktop/`. These local builds are unsigned, so Windows SmartScreen may warn until release signing is configured.
+On first launch the packaged application opens in a no-project state; choose a folder from the PROJECT control in the sidebar. Later launches restore the most recent valid project, and temporary portable-extraction directories are never treated as projects.
+
+It includes native project-folder selection, searchable and removable conversations, deletion of individual user or assistant messages, streamed responses, local/auto/cloud routing, selective execution plans for complex work, manual task profiles, cancellation, expandable tool activity, workspace files, Git status/diff, provider usage, and inline permission decisions. Completed tasks update a bounded structured memory while preserving a literal recent window; each durable update appears as a persisted, collapsed “Estado actualizado” disclosure. All Qwen reasoning iterations in one run share a single collapsed “Pensó X…” disclosure; emergency context compaction is also recorded separately.
+
+While a run is active, the desktop composer accepts up to three additional messages. They persist with the conversation, appear as removable `En cola` entries, and run sequentially against the state produced by prior work. A separate stop control cancels only the active run. Safe shell commands and workspace file edits are always allowed; destructive command detection remains enforced.
+
+Settings edits the selected project's `liminal.config.json` through a validated main-process command. It covers the local endpoint/model/generation parameters, Qwen health, ordered task routes and their providers, permissions, Codex availability and approval, and context limits. The renderer uses context isolation, sandboxing, a restrictive CSP, and a narrow preload bridge; it never receives direct Node or filesystem access.
+
 ## Development and verification
 
 ```bash
@@ -134,6 +190,55 @@ pnpm build
 ```
 
 Automated tests use mocked providers and temporary workspaces; they do not consume cloud quota. A live llama.cpp integration remains optional because it requires a running local server. Cloud integration is never run automatically.
+
+## Reproducible benchmarks
+
+Benchmarks are opt-in and run outside normal CLI/Desktop execution. A manifest identifies the prompt, pristine fixture workspace, runner, labels, run count, and verification command. Before every run, the harness recursively copies the same fixture into a new workspace, so agent edits and sessions cannot leak into later repetitions.
+
+Run the checked-in local baseline three times:
+
+```powershell
+npx pnpm@10.20.0 benchmark run --manifest benchmarks/baseline-temperature.json --runs 3
+```
+
+Results are written under `benchmarks/results/` unless `--output PATH` is supplied. Every run contains its copied workspace, provider JSONL traces, session, and `result.json`. The root contains:
+
+- `report.json`: manifest, effective model configuration, individual measurements, availability/source metadata, and mean/median/population-standard-deviation/minimum/maximum.
+- `runs.csv`: one row per run with separate value, availability, and source columns for every metric.
+
+The effective configuration records runner, mode, endpoint, model, context, effective temperature, output cap, thinking state, reasoning effort, and quantization availability. Metrics are never silently synthesized: each is tagged `measured`, `estimated`, or `unavailable`. Current Liminal traces passively use provider token usage and llama.cpp timing/cache fields only when they are already present in the streamed response; absent fields remain unavailable. The benchmark never sends tokenizer or telemetry-only model requests. Timing from streaming/tool events uses a monotonic clock.
+
+The benchmark package is not imported by the CLI, Desktop, core agent, tools, routing, context builder, or providers. It runs only through the explicit `benchmark` command. With benchmarking disabled—the default—there are no benchmark event observers, trace files, workspace copies, verification commands, or extra model requests. Provider debug logging also remains independently disabled by default. Benchmark collection does not rewrite prompts or configuration and does not change sampling, context selection, tool execution, reasoning, routing, stopping, or agent decisions.
+
+For longer workflows and follow-up behavior, a manifest can use `steps` instead of a single `prompt`. Liminal executes those prompts sequentially against the same session and copied workspace. A step may define its own verification command, while the manifest-level verification remains the final quality gate. The checked-in complex suite first builds an issue tracker, verifies its five base tests, then asks the same agent session to add dependencies, guarded completion, bounded undo/redo, statistics, and compatible persistence before running all ten tests:
+
+```powershell
+npx pnpm@10.20.0 benchmark run --manifest benchmarks/complex-followup.json --runs 3 --output benchmarks/results/complex-reasoning-replay
+```
+
+This suite intentionally takes substantially longer than the temperature-parser smoke benchmark. Each `result.json` records both step outcomes and the intermediate base-test verification. Multi-step generic command runners are rejected because they cannot guarantee conversation continuity.
+
+The checked-in OpenCode manifest runs the same two prompts and verification commands from the same pristine fixture. Every repetition creates a separate OpenCode session; the second prompt resumes that exact session with `--session`, so it sees the first implementation and conversation:
+
+```powershell
+npx pnpm@10.20.0 benchmark run --manifest benchmarks/complex-followup-opencode.json --runs 3 --output benchmarks/results/complex-opencode
+```
+
+The manifest pins the OpenCode model and agent. Change its `runner.model` only if `opencode models` reports a different identifier for the same loaded llama.cpp model. The adapter uses JSON output for passive metrics and grants OpenCode its normal automatic build-agent permissions. A generic external executable is also supported with `kind: "command"`, `command`, and `args`; `{workspace}` and `{prompt}` placeholders are expanded. External runs receive the same workspace reset and verification. Provider-internal fields not present in their output are explicitly unavailable.
+
+For a three-way comparison of the original Liminal behavior, the reasoning-replay candidate, and OpenCode:
+
+```powershell
+npx pnpm@10.20.0 benchmark compare benchmarks/results/complex-original-baseline/report.json benchmarks/results/complex-reasoning-replay/report.json benchmarks/results/complex-opencode/report.json --output benchmarks/results/complex-three-way.json
+```
+
+Compare two or more reports, using the first as baseline:
+
+```powershell
+npx pnpm@10.20.0 benchmark compare benchmarks/results/BASELINE/report.json benchmarks/results/CANDIDATE/report.json --output benchmarks/results/comparison.json
+```
+
+Comparison produces JSON and CSV with each mean, absolute delta, and percentage delta from the first report. Use manifest labels for Liminal/OpenCode version, model build, quantization, llama.cpp build, configuration revision, and experiment name. Do not compare reports unless their task manifest and initial fixture are identical. For useful optimization decisions, require at least three successful runs and check completion plus test results alongside reasoning/time reductions.
 
 Run the opt-in local integration test with:
 

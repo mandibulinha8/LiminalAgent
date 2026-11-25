@@ -1,0 +1,341 @@
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { configSchema, loadConfig, type LiminalConfig } from '@liminal/config';
+import { AgentEngine, createDefaultTools, RememberingApprovalHandler, SessionStore, ToolRegistry } from '@liminal/core';
+import { CodexCliProvider, LocalOpenAIProvider, type LocalContextInspection } from '@liminal/providers';
+import type { AgentEvent, ApprovalHandler, ApprovalRequest, ModelMode, QueuedRun, Session } from '@liminal/shared';
+import type { DesktopEvent, DesktopSnapshot } from './contracts.js';
+
+let mainWindow: BrowserWindow | undefined;
+let workspace = process.cwd();
+let workspaceSelected = false;
+let config: LiminalConfig;
+let engine: AgentEngine;
+let sessions: SessionStore;
+let activeSession: Session | undefined;
+let activeRun: AbortController | undefined;
+let activeRunTask: Promise<void> | undefined;
+let approvals: RememberingApprovalHandler;
+let runtimeTools: ToolRegistry;
+let runtimeGeneration = 0;
+let drainQueueAfterRun = true;
+let knownWorkspaces: string[] = [];
+let localInspection: LocalContextInspection = { ok: false, detail: 'Not checked yet' };
+const pendingApprovals = new Map<string, (approved: boolean) => void>();
+
+app.setAppUserModelId('dev.liminal.desktop');
+
+const registryPath = (): string => path.join(app.getPath('userData'), 'projects.json');
+const loadWorkspaceRegistry = async (): Promise<void> => {
+  try {
+    const value = JSON.parse(await readFile(registryPath(), 'utf8')) as unknown;
+    knownWorkspaces = Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string').map((item) => path.resolve(item)) : [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.warn('Could not load project registry', error);
+  }
+};
+const isRuntimeDirectory = (candidate: string): boolean => {
+  if (!app.isPackaged) return false;
+  const relativeToTemp = path.relative(path.resolve(app.getPath('temp')), path.resolve(candidate));
+  return relativeToTemp === '' || (!relativeToTemp.startsWith('..') && !path.isAbsolute(relativeToTemp));
+};
+const initialWorkspace = async (): Promise<string | undefined> => {
+  for (const candidate of knownWorkspaces) {
+    if (isRuntimeDirectory(candidate)) continue;
+    try { if ((await stat(candidate)).isDirectory()) return candidate; } catch { /* stale project entries are skipped */ }
+  }
+  return undefined;
+};
+const rememberWorkspace = async (value: string): Promise<void> => {
+  const resolved = path.resolve(value);
+  knownWorkspaces = [resolved, ...knownWorkspaces.filter((item) => path.resolve(item) !== resolved)];
+  await writeFile(registryPath(), JSON.stringify(knownWorkspaces, null, 2), 'utf8');
+};
+const storeForWorkspace = async (value: string): Promise<SessionStore> => {
+  const resolved = path.resolve(value);
+  const projectConfig = resolved === workspace && config ? config : await loadConfig(resolved);
+  return new SessionStore(path.resolve(resolved, projectConfig.sessions.directory));
+};
+const listAllSessions = async () => {
+  const groups = await Promise.all(knownWorkspaces.map(async (project) => {
+    try { return await (await storeForWorkspace(project)).list(); } catch { return []; }
+  }));
+  return groups.flat().sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+};
+const listEligibleProjects = async () => {
+  const projects = await Promise.all(knownWorkspaces.map(async (project) => {
+    try {
+      const store = await storeForWorkspace(project);
+      const summaries = await store.list();
+      for (const summary of summaries) if ((await store.load(summary.id)).messages.length > 0) return { workspace: project, name: path.basename(project) };
+    } catch { /* missing or unreadable projects stay out of the picker */ }
+    return undefined;
+  }));
+  return projects.filter((project): project is { workspace: string; name: string } => project !== undefined);
+};
+
+const send = (event: DesktopEvent): void => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('liminal:event', event);
+};
+
+const denyPendingApprovals = (): void => {
+  for (const resolve of pendingApprovals.values()) resolve(false);
+  pendingApprovals.clear();
+};
+
+const stopActiveRun = async (drainQueue = false): Promise<void> => {
+  drainQueueAfterRun = drainQueue;
+  activeRun?.abort();
+  denyPendingApprovals();
+  await activeRunTask;
+  drainQueueAfterRun = true;
+};
+
+class DesktopApprovals implements ApprovalHandler {
+  approve(request: ApprovalRequest): Promise<boolean> {
+    const id = randomUUID();
+    send({ type: 'approval', id, request });
+    return new Promise((resolve) => pendingApprovals.set(id, resolve));
+  }
+}
+
+const localProvider = (timeoutMs?: number) => new LocalOpenAIProvider({
+  ...config.model.local,
+  timeoutMs: timeoutMs ?? config.model.local.requestTimeoutMs,
+  ...(config.logging.providerDebug.enabled ? { debugTrace: { directory: path.resolve(workspace, config.logging.providerDebug.directory) } } : {}),
+});
+
+const initialize = async (nextWorkspace: string, selected = true): Promise<void> => {
+  const generation = ++runtimeGeneration;
+  workspace = path.resolve(nextWorkspace);
+  workspaceSelected = selected;
+  config = await loadConfig(workspace);
+  localInspection = await localProvider(2_500).inspectContext(AbortSignal.timeout(2_500));
+  if (config.model.local.autoDetectContextSize && localInspection.contextSize) config.model.local.contextSize = localInspection.contextSize;
+  if (config.model.local.autoDetectTemperature && localInspection.temperature !== undefined) config.model.local.temperature = localInspection.temperature;
+  sessions = new SessionStore(path.resolve(workspace, config.sessions.directory));
+  const cloud = new CodexCliProvider({
+    executable: config.model.cloud.executable,
+    timeoutMs: config.model.cloud.timeoutMs,
+    ...(config.model.cloud.model ? { model: config.model.cloud.model } : {}),
+  });
+  approvals = new RememberingApprovalHandler(new DesktopApprovals());
+  runtimeTools = new ToolRegistry(createDefaultTools(config.context.maxToolOutputCharacters), {
+    read: config.permissions.read,
+    write: config.permissions.fileEdits,
+    shell: config.permissions.shell,
+    git: config.permissions.git,
+    cloud: config.permissions.cloud,
+  }, approvals);
+  engine = new AgentEngine({
+    config,
+    local: localProvider(),
+    cloud,
+    tools: runtimeTools,
+    sessions,
+    approvals,
+    onEvent: (event: AgentEvent) => { if (generation === runtimeGeneration && event.type !== 'approval-required') send({ type: 'agent', event }); },
+  });
+  activeSession = undefined;
+  if (workspaceSelected) await rememberWorkspace(workspace);
+};
+
+const snapshot = async (): Promise<DesktopSnapshot> => {
+  const listedSessions = await sessions.list();
+  return {
+    workspace,
+    workspaceName: workspaceSelected ? path.basename(workspace) : 'Choose a project',
+    workspaceSelected,
+    mode: engine.getMode(),
+    sessions: workspaceSelected ? listedSessions.filter((session) => path.resolve(session.workspace) === workspace) : [],
+    allSessions: await listAllSessions(),
+    projects: await listEligibleProjects(),
+    ...(activeSession ? { activeSession } : {}),
+    grantedPermissions: approvals.granted(),
+    localHealth: localInspection,
+    config,
+  };
+};
+
+const createWindow = async (): Promise<void> => {
+  mainWindow = new BrowserWindow({
+    width: 1380,
+    height: 900,
+    minWidth: 820,
+    minHeight: 620,
+    title: 'Liminal',
+    icon: path.join(import.meta.dirname, 'assets', 'liminalsmall.png'),
+    backgroundColor: '#f7f6f2',
+    show: false,
+    webPreferences: {
+      preload: path.join(import.meta.dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https:\/\/(docs\.liminal\.dev|github\.com)\//.test(url)) void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  await mainWindow.loadFile(path.join(import.meta.dirname, 'index.html'));
+  mainWindow.once('ready-to-show', () => mainWindow?.show());
+};
+
+ipcMain.handle('liminal:snapshot', snapshot);
+ipcMain.handle('liminal:workspace-open', async () => {
+  const choice = await dialog.showOpenDialog(mainWindow!, { properties: ['openDirectory'], title: 'Open a project in Liminal' });
+  if (choice.canceled || !choice.filePaths[0]) return undefined;
+  await stopActiveRun();
+  await initialize(choice.filePaths[0]);
+  return snapshot();
+});
+ipcMain.handle('liminal:workspace-select', async (_event, value: unknown) => {
+  if (typeof value !== 'string') throw new Error('Invalid project path');
+  const target = path.resolve(value);
+  if (!knownWorkspaces.some((item) => path.resolve(item) === target)) throw new Error('Unknown project');
+  await stopActiveRun();
+  await initialize(target);
+  return snapshot();
+});
+ipcMain.handle('liminal:session-new', async () => { activeSession = undefined; return snapshot(); });
+ipcMain.handle('liminal:session-load', async (_event, value: unknown) => {
+  const parsed = value as { id?: unknown; workspace?: unknown };
+  if (typeof parsed?.id !== 'string' || typeof parsed.workspace !== 'string') throw new Error('Invalid session selection');
+  const targetWorkspace = path.resolve(parsed.workspace);
+  if (targetWorkspace !== workspace) { await stopActiveRun(); await initialize(targetWorkspace); }
+  const loaded = await sessions.load(parsed.id);
+  if (path.resolve(loaded.workspace) !== workspace) throw new Error('Session belongs to another workspace');
+  activeSession = loaded;
+  engine.setMode(loaded.mode);
+  return snapshot();
+});
+ipcMain.handle('liminal:session-delete', async (_event, value: unknown) => {
+  const parsed = value as { id?: unknown; workspace?: unknown };
+  if (typeof parsed?.id !== 'string' || typeof parsed.workspace !== 'string') throw new Error('Invalid session selection');
+  await (await storeForWorkspace(parsed.workspace)).delete(parsed.id);
+  if (activeSession?.id === parsed.id && path.resolve(parsed.workspace) === workspace) activeSession = undefined;
+  return snapshot();
+});
+ipcMain.handle('liminal:message-delete', async (_event, value: unknown) => {
+  if (typeof value !== 'string') throw new Error('Invalid message identifier');
+  if (activeRun) throw new Error('Stop the active run before deleting a message');
+  if (!activeSession) throw new Error('No active conversation');
+  const target = activeSession.messages.find((item) => item.id === value);
+  if (!target || (target.role !== 'user' && target.role !== 'assistant')) throw new Error('Message not found');
+  const toolCallIds = new Set(target.toolCalls?.map((call) => call.id) ?? []);
+  activeSession.messages = activeSession.messages.filter((item) => item.id !== value && !(item.toolCallId && toolCallIds.has(item.toolCallId)));
+  delete activeSession.taskState.contextSummary;
+  delete activeSession.taskState.memoryEntries;
+  activeSession.taskState.summaryCursor = 0;
+  await sessions.save(activeSession);
+  return snapshot();
+});
+ipcMain.handle('liminal:mode-set', (_event, mode: unknown) => {
+  if (mode !== 'auto' && mode !== 'local' && mode !== 'cloud') throw new Error('Invalid model mode');
+  engine.setMode(mode as ModelMode);
+  return engine.getMode();
+});
+const launchRun = (run: QueuedRun, fromQueue = false): void => {
+  const generation = runtimeGeneration;
+  activeRun = new AbortController();
+  send({ type: 'run-state', running: true });
+  if (fromQueue) send({ type: 'queued-run-started', run });
+  activeRunTask = engine.run(run.objective, { session: activeSession!, workspace, signal: activeRun.signal, ...(run.task ? { task: run.task } : {}) })
+    .then(({ session }) => { if (generation === runtimeGeneration) { activeSession = session; send({ type: 'session', session }); } })
+    .catch((error) => { if (generation === runtimeGeneration) send({ type: 'agent', event: { type: 'error', message: error instanceof Error ? error.message : String(error), recoverable: true } }); })
+    .finally(async () => {
+      if (generation !== runtimeGeneration) return;
+      activeRun = undefined; activeRunTask = undefined;
+      const next = drainQueueAfterRun ? activeSession?.queuedRuns?.shift() : undefined;
+      if (next && activeSession) {
+        await sessions.save(activeSession);
+        send({ type: 'queue-updated', queuedRuns: [...(activeSession.queuedRuns ?? [])] });
+        launchRun(next, true);
+      } else send({ type: 'run-state', running: false });
+    });
+};
+ipcMain.handle('liminal:run-start', async (_event, value: unknown) => {
+  if (!workspaceSelected) throw new Error('Choose a project before starting a run');
+  const parsed = value as { objective?: unknown; task?: unknown };
+  if (typeof parsed?.objective !== 'string' || !parsed.objective.trim()) throw new Error('Write an instruction first');
+  if (parsed.task !== undefined && typeof parsed.task !== 'string') throw new Error('Invalid task profile');
+  const run: QueuedRun = { id: randomUUID(), objective: parsed.objective.trim(), ...(parsed.task ? { task: parsed.task } : {}), createdAt: new Date().toISOString() };
+  if (!activeSession) activeSession = await sessions.create(workspace, engine.getMode(), run.objective.slice(0, 80));
+  if (activeRun) {
+    activeSession.queuedRuns ??= [];
+    if (activeSession.queuedRuns.length >= 3) throw new Error('The queue is full (maximum 3 messages)');
+    activeSession.queuedRuns.push(run); await sessions.save(activeSession);
+    send({ type: 'queue-updated', queuedRuns: [...activeSession.queuedRuns] });
+    return { runId: run.id, queued: true };
+  }
+  launchRun(run);
+  return { runId: run.id, queued: false };
+});
+ipcMain.handle('liminal:queue-remove', async (_event, value: unknown) => {
+  if (typeof value !== 'string' || !activeSession) return;
+  activeSession.queuedRuns = (activeSession.queuedRuns ?? []).filter((run) => run.id !== value);
+  await sessions.save(activeSession);
+  send({ type: 'queue-updated', queuedRuns: [...activeSession.queuedRuns] });
+});
+ipcMain.handle('liminal:run-cancel', async () => { await stopActiveRun(true); });
+ipcMain.handle('liminal:approval-resolve', (_event, value: unknown) => {
+  const parsed = value as { id?: unknown; approved?: unknown };
+  if (typeof parsed?.id !== 'string' || typeof parsed.approved !== 'boolean') throw new Error('Invalid approval decision');
+  pendingApprovals.get(parsed.id)?.(parsed.approved);
+  pendingApprovals.delete(parsed.id);
+});
+ipcMain.handle('liminal:permissions-clear', async () => { approvals.clear(); return snapshot(); });
+ipcMain.handle('liminal:local-test', async (_event, value: unknown) => {
+  const settings = value as { baseUrl?: unknown; model?: unknown };
+  if (typeof settings?.baseUrl !== 'string' || typeof settings.model !== 'string' || !settings.model.trim()) throw new Error('Endpoint and model are required');
+  new URL(settings.baseUrl);
+  return new LocalOpenAIProvider({ ...config.model.local, baseUrl: settings.baseUrl, model: settings.model, timeoutMs: 5_000 }).inspectContext(AbortSignal.timeout(5_000));
+});
+ipcMain.handle('liminal:workspace-inspect', async () => {
+  if (!workspaceSelected) throw new Error('Choose a project before inspecting files');
+  const context = { workspace };
+  const [files, diff, status] = await Promise.all([
+    runtimeTools.execute('list_directory', { path: '.', recursive: true, maxEntries: 1000 }, context),
+    runtimeTools.execute('git_diff', {}, context),
+    runtimeTools.execute('git_status', {}, context),
+  ]);
+  return { files: files.ok ? files.output.split(/\r?\n/).filter(Boolean) : [], diff: diff.output, gitStatus: status.output };
+});
+ipcMain.handle('liminal:file-read', async (_event, filePath: unknown) => {
+  if (typeof filePath !== 'string') throw new Error('Invalid file path');
+  const result = await runtimeTools.execute('read_file', { path: filePath, maxCharacters: 100_000 }, { workspace });
+  if (!result.ok) throw new Error(result.output);
+  return result.output;
+});
+ipcMain.handle('liminal:config-save', async (_event, value: unknown) => {
+  if (!workspaceSelected) throw new Error('Choose a project before saving settings');
+  if (activeRun) throw new Error('Stop the active run before changing settings');
+  const next = configSchema.parse(value);
+  const sessionId = activeSession?.id;
+  await writeFile(path.join(workspace, 'liminal.config.json'), JSON.stringify(next, null, 2), 'utf8');
+  await initialize(workspace);
+  if (sessionId) activeSession = await sessions.load(sessionId).catch(() => undefined);
+  return snapshot();
+});
+
+app.whenReady().then(async () => {
+  await loadWorkspaceRegistry();
+  const firstWorkspace = await initialWorkspace();
+  if (firstWorkspace) await initialize(firstWorkspace);
+  else {
+    const placeholder = path.join(app.getPath('userData'), 'empty-workspace');
+    await mkdir(placeholder, { recursive: true });
+    await initialize(placeholder, false);
+  }
+  await createWindow();
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) void createWindow(); });
+});
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+app.on('before-quit', () => {
+  drainQueueAfterRun = false;
+  activeRun?.abort();
+  denyPendingApprovals();
+});

@@ -6,7 +6,7 @@ This file is the source of truth for implementation progress. A task is checked 
 
 The MVP is a usable terminal coding agent that can run interactively or from one command, talks to a configurable llama.cpp OpenAI-compatible endpoint, executes bounded repository tools through an approval policy, persists and resumes sessions, and supports explicit or heuristic handoff to the documented non-interactive Codex CLI. The same core exposes commands and events without depending on terminal APIs.
 
-The shipped full-screen TUI and production packaging are post-MVP additions. Electron and semantic retrieval remain future work.
+The shipped full-screen TUI, production packaging, and first Electron desktop slice are post-MVP additions. Semantic retrieval remains future work.
 
 ## Architectural decisions
 
@@ -92,12 +92,128 @@ The shipped full-screen TUI and production packaging are post-MVP additions. Ele
 - [x] Harden secret detection, symlink/path escape handling, command classification, and Windows behavior.
 - [x] Add CI, release packaging, installation docs, changelog, and license.
 
-## Phase 8 — Electron (future; do not implement yet)
+## Phase 8 — Electron desktop
 
 - [x] Document an Electron main/renderer adapter over the same command/event API.
 - [x] After CLI stability, design project management, conversation, file browser, visual diff, timeline, routing, usage, config, and session views.
+- [x] Implement the isolated Electron shell with workspace selection, resumable conversations, streaming, routing mode selection, cancellation, local health, activity events, and protected inline approvals.
+  - Acceptance: main/preload/renderer compile independently; the renderer is sandboxed with context isolation and no Node integration; the app opens successfully on Windows.
+
+## Investigation — Qwen tool-use behavior versus OpenCode (2026-11-25)
+
+Reference inspected: `anomalyco/opencode` commit `092c1161b7a20bfc023721cae16059301479af82` from the public `dev` branch. This investigation intentionally implements diagnostics only; the behavioral changes below remain proposals until real Liminal/OpenCode request traces confirm causality.
+
+### Concrete differences
+
+| Area | OpenCode | Liminal | Likely relevance |
+| --- | --- | --- | --- |
+| System prompt | Short generic harness prompt; tells the model to prefer dedicated tools and parallelize independent calls. Tool-specific instructions are conditional on available tools. | Adds workspace, memory, verification, reasoning-effort, and explicit meta-reasoning guidance in one system message. | Medium. Liminal asks the model to reason about how it reasons; this may amplify deliberation, but prompt text alone does not explain losing the transition to tools. |
+| Tool vocabulary | Conventional names learned by coding models: `read`, `write`, `edit`, `shell`, `glob`, `grep`; descriptions explain pagination, exact replacement, and when to use alternatives. | Candidate now exposes `read`, `write`, `edit`, `shell`, `glob`, `grep`, and `list` with richer guidance; legacy names remain execution aliases for old sessions. | Candidate implemented; benchmark against the recorded baseline. |
+| Tool results | Sends direct model-facing text/content, with explicit error results. | Candidate sends successful output directly and concise prefixed error text; structured status remains in message metadata and summaries. | Candidate implemented; benchmark against the recorded baseline. |
+| Assistant construction | One structured assistant message retains text, reasoning parts, tool calls, provider metadata, and then ordered tool-result messages. Tool-only assistant content becomes `null` on OpenAI Chat. | Candidate retains tool-step reasoning, tool calls, and metadata together and serializes tool-only assistant content as `null`. | Candidate implemented; benchmark against the recorded baseline. |
+| Reasoning replay | Parses `reasoning`, `reasoning_content`, `reasoning_text`, and configured fields; preserves reasoning and replays it on prior assistant messages, including the assistant that produced tool calls. Can require an empty reasoning field for compatible models. | Candidate accumulates `reasoning_content`, retains it only on assistant steps with tool calls, counts it in context, and replays it structurally. Final-response reasoning remains ephemeral. | Highest-priority candidate implemented; benchmark against the recorded baseline. |
+| Tool-call parsing | Maintains a provider-neutral lifecycle for reasoning/text/tool-call deltas, invalid JSON, partial calls, finish reasons, and provider metadata. Normalizes a response with tool calls to a tool-call finish even when the provider reports `stop`. | Concatenates fragmented name/arguments by numeric index. Accepts the provider finish reason but the loop ignores it and decides only from collected calls/content. | Medium. Liminal's parser handles the happy path but loses native metadata and has fewer recovery semantics. |
+| Sampling | Leaves temperature/top-p unset unless model/provider/variant configuration supplies them; provider defaults therefore survive. Output limits are computed from model/context metadata. | Always sends `temperature: 0.2`; omits only `max_tokens` when configured as `0`; always sends `reasoning_format: "deepseek"` and `chat_template_kwargs.enable_thinking`. | High enough to trace. The unconditional `reasoning_format` and temperature may interact with the llama.cpp Qwen template differently from OpenCode. No sampler change should be made until wire traces are compared. |
+| Parallel tools | Provider option is left unset unless explicitly configured, allowing the endpoint default. Multiple local tool calls are executed concurrently with results returned in call order. | Candidate still leaves the provider option unset but executes returned calls concurrently and appends results in call order. | Candidate implemented; benchmark against the recorded baseline. |
+| Loop/stopping | A step continues only when a non-provider tool was called/settled. Invalid JSON becomes a tool error the model can repair. Output-limit continuation is explicit. At the configured final step, tools stay in the cached prefix but `toolChoice` becomes `none`. | Continues when `toolCalls.length > 0`; invalid JSON is returned as a tool result; after `maxToolIterations`, makes an extra tool-free summarization request. | Low-medium for the initial overthinking; relevant to recovery and finalization behavior. |
+| Streaming | Builds durable reasoning/text/tool lifecycle parts with provider metadata and settles tools as stream events. | Emits reasoning/text deltas to UI and assembles calls, but reasoning is ephemeral and not part of the durable response. | High because the streaming representation determines what can be replayed. |
+
+Primary OpenCode references:
+
+- `packages/core/src/session/runner/prompt/system.txt` and `packages/core/src/session/system-prompt.ts`
+- `packages/core/src/tool/plugin/{read,write,edit,shell,glob,grep}.ts`
+- `packages/core/src/session/runner/to-llm-message.ts`
+- `packages/core/src/session/runner/{llm,step,publish-llm-event}.ts`
+- `packages/core/src/session/model-request.ts`
+- `packages/ai/src/protocols/openai-chat.ts`
+- `packages/ai/src/{loop,tool-runtime}.ts`
+- `services/site/src/docs/content/models.mdx`
+
+### Diagnostic work completed
+
+- [x] Add opt-in local-provider JSONL traces using `logging.providerDebug.enabled` and `logging.providerDebug.directory`.
+  - Each trace records the complete redacted request URL/headers/body, response metadata, every decoded SSE chunk, errors, and the assembled result.
+  - Credential-like object keys, bearer tokens, common API-key prefixes, and credential assignments in strings are replaced with `[REDACTED]`.
+  - Debugging is off by default and trace write failures never fail the model request.
+- [x] Read llama.cpp's active temperature from `/props` and use it by default, with an explicit automatic/manual setting and the configured value retained as fallback.
+
+### Reproducible performance baseline
+
+- [x] Add an optional benchmark harness with an immutable fixture copied into a fresh workspace for every run.
+- [x] Record reasoning/tool/text timing phases, provider token/timing/cache telemetry when exposed, request and tool counts, repeated/failed calls, verification outcome, test counts, total duration, and effective model configuration.
+- [x] Mark every metric as measured, estimated, or unavailable; never silently substitute character counts or wall-clock guesses for missing provider telemetry.
+- [x] Keep collection strictly opt-in and passive: no benchmark code is imported by product runtimes, no telemetry/tokenizer request is sent, and no prompt, sampling, context, tool, reasoning, routing, or stopping behavior is changed.
+- [x] Export per-run and aggregate JSON plus CSV, including mean, median, population standard deviation, minimum, and maximum.
+- [x] Add Liminal, OpenCode, and generic command runners and report comparison with absolute/percentage deltas.
+- [x] Add `baseline-temperature-parser-v1`, pinned fixture inputs, three-run default, and an independent `npm test` completion gate.
+- [x] Add an OpenCode adapter for the complex follow-up suite. It creates an isolated session per run, captures its session ID from JSON events, and resumes that session for the follow-up prompt instead of comparing unrelated turns. The adapter targets the installed OpenCode 1.18.25 CLI and does not use the newer unsupported `--archived` option.
+- [x] Capture the first successful three-run baseline before changing reasoning replay, prompts, tool schemas, sampling, or the agent loop.
+  - Baseline: `benchmarks/results/qwen-baseline/report.json`, captured 2026-11-25 with `baseline-temperature-parser-v1` over three identical clean workspaces.
+  - Quality gate: 3/3 completed, 12/12 tests passed, zero failed/invalid tools, and zero repeated tools.
+  - Mean performance: 54.957 s total, 15.179 s reasoning, 15.535 s prompt processing, 7.797 s text generation, 0.495 s tool execution, and 6.310 s to first tool.
+  - Mean volume: 12,929 prompt tokens across requests, 1,118 generated tokens, 3,111 peak prompt/context tokens, 6.33 tool calls, and 5.33 model requests.
+  - Mean throughput/cache: 911.27 prompt tokens/s, 28.82 generated tokens/s, and 2,830 KV-cache reuse tokens.
+  - Reasoning-token counts and per-tool reasoning-token intervals were unavailable because this llama.cpp response did not expose them; no estimate was substituted.
+
+Baseline policy: keep the task manifest, fixture contents, verification command, model file, quantization, llama.cpp build, context size, and sampling configuration identical across candidates. A performance change is acceptable only if completion rate and tests do not regress. The primary optimization measures are reasoning tokens and total execution time; tool failures, repeated calls, prompt/context growth, and generation speed are diagnostic guardrails.
+
+Post-baseline candidate `reasoning-replay-v1` (`benchmarks/results/qwen-reasoning-replay/report.json`) was measured over three successful runs. It initially remained disabled after the smoke regression, then was **adopted on 2026-11-25** after the complex and OpenCode comparisons showed materially better stability and overall performance for representative work:
+
+- Quality remained stable: 3/3 completed, 12/12 tests passed, zero failed/invalid tools, and zero repeated tools.
+- Mean total execution increased from 54.957 s to 62.721 s (+14.13%).
+- Mean reasoning time increased from 15.179 s to 23.563 s (+55.24%).
+- Prompt tokens increased 21.00%, generated tokens 30.88%, peak context 20.77%, and model requests 6.26%.
+- Prompt processing became 24.77% faster and tool execution 12.03% faster, but those gains did not offset the added reasoning/context/generation work.
+- Because this candidate bundles reasoning replay, direct tool results, conventional tool names/descriptions, `null` tool-only content, and concurrent execution, the benchmark does not establish which individual change caused the smoke regression. Keep the smoke cost visible and isolate components in future optimization work rather than treating the bundle as universally optimal.
+- The combined candidate was temporarily reverted after measurement so `complex-issue-tracker-followup-v1` can establish an original-behavior complex baseline under the same model/server conditions. Benchmark infrastructure and fixtures remain unchanged.
+
+- [x] Add a complex multi-turn benchmark for the failure modes observed in real use.
+  - `complex-issue-tracker-followup-v1` executes two prompts in the same Liminal session and workspace.
+  - Turn one implements validated CRUD, filtering, immutable snapshots, atomic import/export, and monotonic IDs, then runs five base tests.
+  - Turn two extends the existing implementation with dependency graphs, cycle rejection, guarded completion, bounded undo/redo, statistics, and persistence compatibility, then runs the complete ten-test suite.
+  - Per-step results and intermediate verification are recorded separately; aggregate agent time excludes benchmark-owned verification commands.
+  - First `reasoning-replay-v1` result: `benchmarks/results/complex-reasoning-replay/report.json`.
+  - Quality: 3/3 complete; every first turn passed 5/5 base tests and every follow-up passed 10/10 final tests.
+  - Mean cost: 666.31 s total agent time, 279.84 s reasoning, 186.51 s prompt processing, 39.22 s text generation, 216,708 accumulated prompt tokens, 13,310 generated tokens, 18,240 peak context tokens, 24.67 tool calls, and 20 model requests.
+  - Variance is material: total time ranged from 497.03 s to 810.70 s; requests ranged from 18 to 24 and tools from 21 to 32.
+  - The model recovered from intermediate failures in two runs: one failed exact edit and one initially failing final test run; both ended at 10/10.
+  - The current repeated-call metric counts exact calls across both turns, so legitimate follow-up re-reads are included. Split repetition by step before using this metric as evidence of looping in multi-turn suites.
+
+Complex original-versus-candidate comparison: `benchmarks/results/complex-comparison.json`.
+
+- Quality was identical: both configurations completed 3/3 runs, passed 5/5 after the initial turn, and passed 10/10 after the follow-up.
+- On the complex suite, `reasoning-replay-v1` reduced mean total agent time from 1,200.10 s to 666.31 s (-44.48%) and mean reasoning time from 493.66 s to 279.84 s (-43.31%).
+- It also reduced text-generation time 23.19%, generated tokens 37.11%, failed/invalid tool calls 72.73%, repeated exact calls 36.84%, and model requests 4.76%.
+- The original behavior was highly unstable: 11.86, 18.80, and 29.35 minutes. Its slowest run spent 15.89 minutes reasoning and generated 35,462 tokens. The candidate ranged from 8.28 to 13.51 minutes.
+- The candidate increased accumulated prompt tokens 31.87% and peak context 42.94% because tool-step reasoning was replayed. Faster prompt processing and much less regenerated reasoning/output outweighed that context cost for this task.
+- This conflicts with the smoke benchmark, where the same combined candidate increased total time 14.13% and reasoning time 55.24%. The combined package is beneficial for complex multi-turn work but wasteful for simple work; do not enable it universally without isolating components or gating behavior by task complexity/follow-up state.
+
+OpenCode comparison: `benchmarks/results/complex-three-way.json`, using OpenCode 1.18.25 and the same llama.cpp model, fixture, prompts, session continuity, and verification gates.
+
+- OpenCode completed 2/3 runs. Both successful runs passed 5/5 after the first turn and 10/10 after the follow-up.
+- The failed run passed its first 5/5 tests, then the follow-up request emitted 8,192 output tokens without a tool call and ended with `finish: length`. The workspace consequently retained only the base implementation and passed 5/10 final tests. This reproduces the excessive-reasoning/no-tool-transition failure under OpenCode as well.
+- Mean agent time was 811.90 s across all three OpenCode runs (733.93 s failed, 1,013.11 s and 688.66 s successful), versus 1,200.10 s for original Liminal and 666.31 s for `reasoning-replay-v1`.
+- OpenCode's events reported `tokens.reasoning: 0` even for the exhausted follow-up, so reasoning-token/time comparisons are unavailable rather than evidence of no reasoning. Its input/cache token accounting also differs from Liminal's llama.cpp trace accounting and must not be compared as equivalent without normalization.
+- Decision: enable the measured `reasoning-replay-v1` bundle in Liminal. The replay is stored only on assistant turns that produced tool calls; final-answer reasoning remains ephemeral. Legacy tool names remain execution aliases for persisted sessions.
+- Replay hardening: only consecutive read-only calls execute concurrently; mutations are serialized, and verification commands emitted before same-turn edits are deferred until those edits finish. Context selection keeps each user/tool turn atomic, counts replayed reasoning once, and always retains the current active turn. Compaction distills relevant reasoning decisions into durable state without copying the full hidden chain. Stable system/tool prefixes are retained between tool iterations to support llama.cpp KV-cache reuse.
+
+### Proposed changes, pending trace evidence
+
+- [x] Preserve local reasoning as a structured assistant field and replay it on assistant messages containing tool calls without persisting final-response reasoning.
+- [ ] Compare a captured OpenCode request and Liminal request against the same llama.cpp/Qwen build before changing sampling or prompts.
+- [ ] Stop forcing `reasoning_format: "deepseek"` unless llama.cpp/Qwen model inspection or explicit configuration selects it.
+- [ ] Make temperature optional so the llama.cpp/model default can be tested against Liminal's current `0.2` without changing all users at once.
+- [x] Evaluate OpenCode-compatible tool names/descriptions and direct textual tool results as the first post-baseline candidate; retain legacy execution aliases.
+- [x] Execute returned tool calls concurrently while preserving result order; continue leaving the provider's `parallel_tool_calls` option unset.
+- [x] Normalize tool-only assistant content to `null` for OpenAI-compatible chat.
+- [ ] Add fixtures made from real Qwen/llama.cpp SSE traces, including reasoning followed by fragmented parallel tool calls and unusual finish reasons.
+
+Rejected as primary fixes for this phase: artificial thinking-token limits, repetition penalties, and heuristic loop detectors. They could hide the symptom while leaving an invalid or lossy assistant/tool transcript unchanged.
 
 ## Progress log
+
+- 2026-11-24: Local provider outages now stop in both local and auto modes without cloud fallback. Auto mode gained transparent ordered task routes with configurable keywords and local/cloud assignments.
+- 2026-11-24: Expanded Electron with validated per-project settings, model health, manual and automatic task routing, workspace files, diff/status, usage, session management, Markdown output, timed reasoning disclosures, and context-compaction disclosures.
 
 - 2026-11-23: Repository inspected. It is empty, has no Git metadata, Node is v26.13.1, Codex CLI is 0.171.0-alpha.13, and pnpm/Corepack is not installed. Chose a minimal pnpm TypeScript monorepo with npm-compatible verification.
 - 2026-11-23: Phase 1 completed. Added six-package strict TypeScript workspace, validated configuration, shared contracts, documentation, linting, formatting, and tests.

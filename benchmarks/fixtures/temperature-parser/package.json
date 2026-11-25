@@ -1,0 +1,6 @@
+{
+  "name": "liminal-benchmark-temperature-parser",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test" }
+}

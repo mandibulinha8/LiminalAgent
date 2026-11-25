@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { ModelMode, Session } from '@liminal/shared';
 import { createId, emptyUsageLedger, nowIso } from '@liminal/shared';
@@ -23,6 +23,10 @@ export class SessionStore {
     const value = JSON.parse(await readFile(path.join(this.directory, `${id}.json`), 'utf8')) as Session;
     if (value.schemaVersion !== 1) throw new Error(`Unsupported session schema: ${String((value as any).schemaVersion)}`);
     return value;
+  }
+  async delete(id: string): Promise<void> {
+    if (!/^[a-zA-Z0-9-]+$/.test(id)) throw new Error('Invalid session identifier');
+    await unlink(path.join(this.directory, `${id}.json`));
   }
   async list(): Promise<Array<Pick<Session, 'id' | 'title' | 'workspace' | 'updatedAt' | 'mode'>>> {
     try {

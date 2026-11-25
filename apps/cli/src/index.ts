@@ -55,6 +55,11 @@ const levels = {
   cloud: config.permissions.cloud,
 };
 const tools = new ToolRegistry(createDefaultTools(config.context.maxToolOutputCharacters), levels, approvals);
+if (config.model.mode !== 'cloud' && config.model.local.autoDetectTemperature) {
+  const inspectionProvider = new LocalOpenAIProvider({ ...config.model.local, timeoutMs: 2_500 });
+  const inspection = await inspectionProvider.inspectContext(AbortSignal.timeout(2_500));
+  if (inspection.temperature !== undefined) config.model.local.temperature = inspection.temperature;
+}
 let streamed = false;
 const renderEvent = (event: AgentEvent): void => {
   if (tui) { tui.onEvent(event); return; }
@@ -69,7 +74,11 @@ const renderEvent = (event: AgentEvent): void => {
     default: break;
   }
 };
-const local = new LocalOpenAIProvider({ ...config.model.local, timeoutMs: config.model.local.requestTimeoutMs });
+const local = new LocalOpenAIProvider({
+  ...config.model.local,
+  timeoutMs: config.model.local.requestTimeoutMs,
+  ...(config.logging.providerDebug.enabled ? { debugTrace: { directory: path.resolve(workspace, config.logging.providerDebug.directory) } } : {}),
+});
 const cloudOptions = { executable: config.model.cloud.executable, timeoutMs: config.model.cloud.timeoutMs, ...(config.model.cloud.model ? { model: config.model.cloud.model } : {}) };
 const cloud = new CodexCliProvider(cloudOptions);
 const engine = new AgentEngine({ config, local, cloud, tools, sessions, approvals, onEvent: renderEvent });

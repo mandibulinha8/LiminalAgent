@@ -1,0 +1,27 @@
+{
+  "id": "complex-issue-tracker-followup-v1",
+  "workspace": "fixtures/issue-tracker",
+  "runs": 3,
+  "mode": "local",
+  "steps": [
+    {
+      "task": "implementation",
+      "prompt": "Implement the issue tracker described in README.md and src/tracker.js. Preserve the exported createTracker API. Support validated issue creation, updates, deletion, filtering, immutable snapshots, JSON export/import, and monotonic IDs. Run npm run test:base and report the result. Do not implement features that are not requested yet.",
+      "verification": { "command": "npm run test:base", "timeoutMs": 60000 }
+    },
+    {
+      "task": "implementation",
+      "prompt": "Extend the tracker you just implemented without rewriting its public API. Add issue dependencies, prevention of completing an issue while an unfinished dependency exists, undo/redo with a maximum of 20 mutating history entries, and summary statistics including blocked issues. Export/import must preserve dependencies and the next monotonic ID, but must not restore undo history. Keep every previous behavior working and run the complete npm test suite."
+    }
+  ],
+  "verification": {
+    "command": "npm test",
+    "timeoutMs": 120000
+  },
+  "runner": { "kind": "liminal" },
+  "labels": {
+    "suite": "complex-followup",
+    "taskVersion": "1",
+    "agentVersion": "original-behavior-complex-baseline"
+  }
+}

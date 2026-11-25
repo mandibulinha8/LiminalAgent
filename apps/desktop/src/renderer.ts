@@ -1,0 +1,580 @@
+import type { AgentEvent, Message, ModelMode, ProviderKind, ToolResult, UsageLedger } from '@liminal/shared';
+import type { LiminalConfig } from '@liminal/config';
+import type { DesktopSnapshot, SessionSummary, WorkspaceInspection } from './contracts.js';
+
+const $ = <T extends HTMLElement>(selector: string): T => document.querySelector(selector) as T;
+const messages = $('#messages');
+const prompt = $<HTMLTextAreaElement>('#prompt');
+const sendButton = $<HTMLButtonElement>('#send');
+const cancelButton = $<HTMLButtonElement>('#cancel-run');
+const approval = $('#approval');
+let running = false;
+let assistant: HTMLElement | undefined;
+let assistantText = '';
+let reasoningText = '';
+let reasoningStarted = 0;
+let reasoningLive: HTMLDetailsElement | undefined;
+let codexProgressSteps: HTMLElement[] = [];
+let codexStarted = 0;
+let localStarted = 0;
+let activeSessionId: string | undefined;
+let sessionsCache: SessionSummary[] = [];
+let allSessionsCache: SessionSummary[] = [];
+let projectsCache: DesktopSnapshot['projects'] = [];
+let currentWorkspace = '';
+let sidebarScope: 'project' | 'chats' = 'project';
+let lastRun: { objective: string; task?: string } | undefined;
+let workspaceReady = false;
+let currentConfig: LiminalConfig;
+let currentUsage: UsageLedger | undefined;
+let currentLocalHealth: DesktopSnapshot['localHealth'] = { ok: false };
+let inspection: WorkspaceInspection | undefined;
+let autoFollow = true;
+let activeActivityProvider: ProviderKind | undefined;
+let runStartActivity: HTMLDetailsElement | undefined;
+let queuedRuns: NonNullable<DesktopSnapshot['activeSession']>['queuedRuns'] = [];
+
+const setRunning = (value: boolean) => {
+  running = value;
+  $('#run-status').textContent = running ? 'Running' : 'Ready';
+  prompt.disabled = !workspaceReady;
+  sendButton.disabled = !workspaceReady;
+  cancelButton.hidden = !running;
+  document.querySelectorAll<HTMLButtonElement>('[data-retry-run],[data-retry-cloud]').forEach((button) => { button.disabled = running; });
+};
+const renderQueue = () => {
+  messages.querySelectorAll('.queued-message').forEach((element) => element.remove());
+  for (const run of queuedRuns ?? []) {
+    const element = document.createElement('section'); element.className = 'queued-message'; element.dataset.queuedRun = run.id;
+    element.innerHTML = `<div><span>${escapeHtml(run.objective)}</span><small>En cola</small></div><button type="button" data-remove-queued="${run.id}" aria-label="Remove queued message"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>`;
+    messages.append(element);
+  }
+  scrollEnd();
+};
+const retryButton = (canEscalate = false): string => `<div class="run-recovery"><button class="retry-run" type="button" data-retry-run ${running ? 'disabled' : ''}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6.1 9a7 7 0 0 1 11.5-2L20 12M4 12l2.4 5a7 7 0 0 0 11.5-2"/></svg><span>Retry</span></button>${canEscalate ? `<button class="retry-run cloud-recovery" type="button" data-retry-cloud ${running ? 'disabled' : ''}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18h10a4 4 0 0 0 .6-8A6 6 0 0 0 6.2 8.3 5 5 0 0 0 7 18Z"/></svg><span>Use Codex</span></button>` : ''}</div>`;
+const renderRunError = (detail: string) => {
+  assistant ??= addMessage('assistant'); assistant.classList.remove('assistant-pending');
+  assistantText = `I couldn't complete that run. ${detail}`;
+  assistant.innerHTML = `<div>${renderMarkdown(assistantText.replace('[context-compaction] ', ''))}</div>${retryButton(detail.includes('[context-compaction]'))}`;
+  scrollEnd();
+};
+
+const escapeHtml = (value: string): string => value.replace(/[&<>'"]/g, (character) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', "'":'&#39;', '"':'&quot;' })[character]!);
+const renderMarkdown = (value: string): string => {
+  const escaped = escapeHtml(value);
+  return escaped
+    .replace(/```([\w-]*)\n([\s\S]*?)```/g, '<pre class="message-code"><code>$2</code></pre>')
+    .replace(/`([^`\n]+)`/g, '<code class="inline-code">$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/^### (.+)$/gm, '<h3>$1</h3>')
+    .replace(/^## (.+)$/gm, '<h2>$1</h2>')
+    .replace(/\n/g, '<br>');
+};
+const scrollEnd = () => { if (autoFollow) requestAnimationFrame(() => { messages.scrollTop = messages.scrollHeight; }); };
+const resizePrompt = () => { prompt.style.height = 'auto'; prompt.style.height = `${Math.min(prompt.scrollHeight, 170)}px`; };
+const formatDuration = (milliseconds: number) => {
+  const amount = milliseconds < 60_000 ? Math.max(1, Math.round(milliseconds / 1000)) : Math.max(1, Math.round(milliseconds / 60_000));
+  const unit = milliseconds < 60_000 ? (amount === 1 ? 'segundo' : 'segundos') : (amount === 1 ? 'minuto' : 'minutos');
+  return `${amount} ${unit}`;
+};
+const reasoningEfforts = ['low', 'balanced', 'high'] as const;
+const reasoningEffortCopy = {
+  low: { label: 'Low', help: 'Prompts Qwen to inspect minimally and act directly on straightforward work.' },
+  balanced: { label: 'Balanced', help: 'Prompts Qwen to match its analysis depth to the task.' },
+  high: { label: 'High', help: 'Prompts Qwen to examine constraints, alternatives, and edge cases on complex work.' },
+} as const;
+const updateReasoningEffortLabel = () => {
+  const effort = reasoningEfforts[Number($<HTMLInputElement>('#setting-reasoning-effort').value)] ?? 'balanced';
+  $<HTMLOutputElement>('#reasoning-effort-label').value = reasoningEffortCopy[effort].label;
+  $('#reasoning-effort-help').textContent = `${reasoningEffortCopy[effort].help} This changes only the system prompt; it never caps reasoning tokens.`;
+};
+
+const wireSuggestions = (root: ParentNode = document) => root.querySelectorAll<HTMLButtonElement>('[data-prompt]').forEach((button) => button.addEventListener('click', () => {
+  prompt.value = button.dataset.prompt ?? ''; resizePrompt(); prompt.focus();
+}));
+
+const createEmpty = (): HTMLElement => {
+  const section = document.createElement('section'); section.className = 'empty-state'; section.id = 'empty-state';
+  section.innerHTML = workspaceReady
+    ? '<img class="hero-logo" src="./assets/liminallogo.png" alt="Liminal"/><h2>What are we building?</h2><p>Liminal works inside your project, keeps routine work local, and asks before consequential actions.</p><div class="suggestions"><button data-prompt="Analyze this repository and explain its architecture. Do not modify files.">Understand this codebase<span>Map architecture and boundaries</span></button><button data-prompt="Find the highest-impact improvement in this project and propose an implementation plan.">Plan an improvement<span>Inspect first, then propose</span></button></div>'
+    : '<img class="hero-logo" src="./assets/liminallogo.png" alt="Liminal"/><h2>Choose a project</h2><p>Open the project selector in the left sidebar to start working. Liminal will remember it for next time.</p>';
+  wireSuggestions(section); return section;
+};
+
+const addMessage = (role: 'user' | 'assistant', content = '', id?: string): HTMLElement => {
+  document.querySelector('#empty-state')?.remove();
+  const element = document.createElement('div'); element.className = `message ${role}`;
+  if (role === 'assistant') element.innerHTML = renderMarkdown(content); else element.textContent = content;
+  if (id) {
+    element.dataset.messageId = id;
+    const remove = document.createElement('button');
+    remove.className = 'message-delete'; remove.type = 'button'; remove.dataset.deleteMessage = id;
+    remove.setAttribute('aria-label', 'Delete message'); remove.title = 'Delete message';
+    remove.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 7h12M9 7V5h6v2m-8 0 1 12h8l1-12"/></svg>';
+    element.append(remove);
+  }
+  messages.append(element); scrollEnd(); return element;
+};
+
+const finalizeReasoning = () => {
+  if (!reasoningText) return;
+  if (reasoningLive) {
+    reasoningLive.open = false;
+    reasoningLive.querySelector('summary')!.textContent = `Pensó ${formatDuration(Date.now() - reasoningStarted)}`;
+    reasoningLive.querySelector('pre')!.textContent = reasoningText;
+  }
+  reasoningLive = undefined; reasoningText = ''; reasoningStarted = 0;
+};
+
+const finalizeCodexProgress = (finalText?: string) => {
+  const last = codexProgressSteps.at(-1);
+  if (finalText && last?.dataset.progressText === finalText) last.remove();
+  codexProgressSteps = []; codexStarted = 0;
+};
+
+const addCodexProgress = (message: string) => {
+  if (!message.trim()) return;
+  if (!codexStarted) codexStarted = Date.now();
+  const step = document.createElement('section'); step.className = 'model-step cloud'; step.dataset.progressText = message;
+  step.innerHTML = `<small>Cloud · Codex</small><div>${renderMarkdown(message)}</div>`;
+  if (assistant) messages.insertBefore(step, assistant); else messages.append(step);
+  codexProgressSteps.push(step); scrollEnd();
+};
+
+const finalizeLocalProgress = () => {
+  localStarted = 0;
+};
+
+const addLocalProgress = (message: string) => {
+  if (!message.trim()) return;
+  if (!localStarted) localStarted = Date.now();
+  const step = document.createElement('section'); step.className = 'model-step local';
+  step.innerHTML = `<small>Local · Qwen</small><div>${renderMarkdown(message)}</div>`;
+  if (assistant) messages.insertBefore(step, assistant); else messages.append(step);
+  scrollEnd();
+};
+
+const addExecutionPlan = (phases: Extract<AgentEvent, { type: 'execution-plan' }>['phases']) => {
+  const plan = document.createElement('section'); plan.className = 'execution-plan';
+  plan.innerHTML = `<strong>Plan de ejecución</strong><ol>${phases.map((phase) => `<li><span>${escapeHtml(phase.label)}</span><small class="plan-provider ${phase.provider}">${phase.provider === 'local' ? 'Local · Qwen' : 'Cloud · Codex'}</small></li>`).join('')}</ol>`;
+  if (assistant) messages.insertBefore(plan, assistant); else messages.append(plan);
+};
+
+const addCompactionBlock = (event: Extract<AgentEvent, { type: 'context-compacted' }>) => {
+  const details = document.createElement('details'); details.className = 'context-block';
+  details.innerHTML = `<summary>Contexto compactado · ${event.messages} mensajes · ${event.source === 'local' ? 'Qwen' : 'Codex'}</summary><pre>${escapeHtml(event.summary)}</pre>`;
+  messages.append(details); scrollEnd();
+};
+
+const addMemoryBlock = (summary: string) => {
+  const details = document.createElement('details'); details.className = 'memory-block';
+  details.innerHTML = `<summary>Estado actualizado</summary><pre>${escapeHtml(summary)}</pre>`;
+  messages.append(details); scrollEnd();
+};
+
+const addConceptualDesign = (content: string) => {
+  const details = document.createElement('details'); details.className = 'context-block conceptual-design';
+  details.innerHTML = `<summary>Dirección conceptual · Qwen</summary><pre>${escapeHtml(content)}</pre>`;
+  messages.append(details); scrollEnd();
+};
+
+const toolSummary = (name: string, ok: boolean): string => {
+  if (!ok) return `Falló ${name}`;
+  return ({
+    read_file: 'Se leyó un archivo', write_file: 'Se escribió un archivo', edit_file: 'Se editó un archivo',
+    list_directory: 'Se exploró una carpeta', search_files: 'Se buscaron archivos', search_content: 'Se buscó contenido',
+    run_command: 'Se ejecutó un comando',
+    git_status: 'Se consultó el estado de Git', git_diff: 'Se revisaron los cambios de Git',
+  } as Record<string, string>)[name] ?? `Se completó ${name}`;
+};
+
+const addToolBlock = (name: string, input: unknown, result: ToolResult) => {
+  const details = document.createElement('details'); details.className = `tool-block ${result.ok ? 'ok' : 'error'}`;
+  const invocation = name === 'run_command' && input && typeof input === 'object' && 'command' in input
+    ? String((input as { command: unknown }).command)
+    : `${name} ${JSON.stringify(input, null, 2)}`;
+  details.innerHTML = `<summary><span class="tool-result-dot ${result.ok ? 'success' : 'failure'}" aria-hidden="true"></span><span>${escapeHtml(toolSummary(name, result.ok))}</span></summary><pre><strong>Comando</strong>\n${escapeHtml(invocation)}\n\n<strong>Output</strong>\n${escapeHtml(result.output || '(sin output)')}</pre>`;
+  if (assistant) messages.insertBefore(details, assistant); else messages.append(details);
+  scrollEnd();
+};
+
+const renderMessages = (rows: Message[]) => {
+  messages.innerHTML = '';
+  assistant = undefined; assistantText = ''; codexProgressSteps = []; codexStarted = 0;
+  const calls = new Map(rows.flatMap((row) => row.toolCalls ?? []).map((call) => [call.id, call]));
+  const visible = rows.filter((row) => row.role === 'user' || (row.role === 'assistant' && row.content.trim()) || row.role === 'tool' || row.metadata?.['kind'] === 'memory-update' || row.metadata?.['kind'] === 'conceptual-design' || row.metadata?.['kind'] === 'provider-progress');
+  if (!visible.length) messages.append(createEmpty());
+  else for (const row of visible) {
+    if (row.metadata?.['kind'] === 'memory-update') addMemoryBlock(row.content);
+    else if (row.metadata?.['kind'] === 'conceptual-design') addConceptualDesign(row.content.replace(/^Qwen conceptual design brief for this task:\n/, ''));
+    else if (row.metadata?.['kind'] === 'provider-progress') addCodexProgress(row.content);
+    else if (row.role === 'tool') {
+      const call = row.toolCallId ? calls.get(row.toolCallId) : undefined;
+      let result: ToolResult;
+      try { result = JSON.parse(row.content) as ToolResult; } catch { result = { ok: false, output: row.content, truncated: false, errorKind: 'validation' }; }
+      let input: unknown = {};
+      try { input = JSON.parse(call?.arguments ?? '{}'); } catch { input = call?.arguments ?? ''; }
+      addToolBlock(call?.name ?? 'tool', input, result);
+    }
+    else addMessage(row.role === 'user' ? 'user' : 'assistant', row.content, row.id);
+  }
+  scrollEnd();
+};
+
+const projectName = (workspace: string): string => workspace.split(/[\\/]/).filter(Boolean).at(-1) ?? workspace;
+const renderProjectMenu = () => {
+  const root = $('#known-projects');
+  root.innerHTML = projectsCache.map((project) => `<button role="menuitem" class="${project.workspace === currentWorkspace ? 'active' : ''}" data-project="${escapeHtml(project.workspace)}" title="${escapeHtml(project.workspace)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2 2h9v10H3z"/></svg><span>${escapeHtml(project.name)}</span></button>`).join('');
+  root.querySelectorAll<HTMLButtonElement>('[data-project]').forEach((button) => button.addEventListener('click', async () => {
+    closeProjectMenu(); setSidebarScope('project'); applySnapshot(await window.liminal.selectWorkspace(button.dataset.project!));
+  }));
+};
+const closeProjectMenu = () => {
+  $('#project-menu').hidden = true;
+  $('#project-picker-toggle').setAttribute('aria-expanded', 'false');
+};
+const toggleProjectMenu = () => {
+  const menu = $('#project-menu'); menu.hidden = !menu.hidden;
+  $('#project-picker-toggle').setAttribute('aria-expanded', String(!menu.hidden));
+  if (!menu.hidden) menu.querySelector<HTMLButtonElement>('button')?.focus();
+};
+const renderSessions = () => {
+  const rows = sidebarScope === 'project' ? sessionsCache : allSessionsCache;
+  const query = $<HTMLInputElement>('#session-search').value.trim().toLocaleLowerCase();
+  const filtered = rows.filter((row) => `${row.title} ${projectName(row.workspace)}`.toLocaleLowerCase().includes(query));
+  const nav = $('#sessions');
+  nav.innerHTML = filtered.length ? filtered.map((row) => {
+    const active = row.id === activeSessionId && row.workspace === currentWorkspace;
+    const project = sidebarScope === 'chats' ? `<small>${escapeHtml(projectName(row.workspace))}</small>` : '';
+    return `<div class="session-row"><button class="session ${active ? 'active' : ''}" data-session="${row.id}" data-workspace="${escapeHtml(row.workspace)}" title="${escapeHtml(row.title)}"><span>${escapeHtml(row.title)}</span>${project}</button><button class="session-delete" data-delete="${row.id}" data-workspace="${escapeHtml(row.workspace)}" aria-label="Delete ${escapeHtml(row.title)}"><svg viewBox="0 0 24 24"><path d="M6 7h12M9 7V5h6v2m-8 0 1 12h8l1-12"/></svg></button></div>`;
+  }).join('') : '<div class="activity-empty">No matching conversations.</div>';
+  nav.querySelectorAll<HTMLButtonElement>('[data-session]').forEach((button) => button.addEventListener('click', async () => applySnapshot(await window.liminal.loadSession(button.dataset.session!, button.dataset.workspace!))));
+  nav.querySelectorAll<HTMLButtonElement>('[data-delete]').forEach((button) => button.addEventListener('click', async () => applySnapshot(await window.liminal.deleteSession(button.dataset.delete!, button.dataset.workspace!))));
+};
+
+const setSidebarScope = (scope: 'project' | 'chats') => {
+  sidebarScope = scope;
+  const project = scope === 'project';
+  $('#scope-project').classList.toggle('active', project); $('#scope-project').setAttribute('aria-selected', String(project));
+  $('#scope-chats').classList.toggle('active', !project); $('#scope-chats').setAttribute('aria-selected', String(!project));
+  $('#session-heading').textContent = project ? 'PROJECT CHATS' : 'ALL CHATS';
+  $<HTMLInputElement>('#session-search').placeholder = project ? 'Search project chats' : 'Search all chats';
+  renderSessions();
+};
+
+const setActivityProvider = (item: HTMLDetailsElement, provider?: ProviderKind) => {
+  const badge = item.querySelector<HTMLElement>('.activity-provider');
+  if (!badge || !provider) return;
+  badge.hidden = false;
+  badge.className = `activity-provider ${provider}`;
+  badge.textContent = provider === 'local' ? 'Local' : 'Cloud';
+};
+
+const addActivity = (title: string, detail = '', kind = '', provider = activeActivityProvider): HTMLDetailsElement => {
+  $('#activity-list').querySelector('.activity-empty')?.remove();
+  const item = document.createElement('details'); item.className = `activity-item ${kind}`;
+  item.innerHTML = `<summary><span class="activity-provider" hidden></span><span>${escapeHtml(title)}</span></summary>${detail ? `<pre>${escapeHtml(detail)}</pre>` : ''}`;
+  setActivityProvider(item, provider);
+  $('#activity-list').append(item);
+  return item;
+};
+
+const renderUsage = (usage?: UsageLedger) => {
+  currentUsage = usage;
+  $('#usage-content').innerHTML = usage ? `<dl class="usage-grid"><div><dt>Local requests</dt><dd>${usage.localRequests}</dd></div><div><dt>Cloud requests</dt><dd>${usage.cloudRequests}</dd></div><div><dt>Cloud escalations</dt><dd>${usage.cloudEscalations}</dd></div><div><dt>Local tokens</dt><dd>${usage.localTokens.totalTokens?.toLocaleString() ?? 'Not reported'}</dd></div><div><dt>Cloud tokens</dt><dd>${usage.cloudTokens.totalTokens?.toLocaleString() ?? 'Not reported'}</dd></div><div><dt>Status</dt><dd>${usage.completed ? 'Completed' : 'In progress'}</dd></div></dl>` : '<div class="panel-loading">Start a conversation to see usage reported by each provider.</div>';
+};
+
+const renderGrantedPermissions = (granted: DesktopSnapshot['grantedPermissions']) => {
+  const permissions = $('#permissions');
+  permissions.hidden = granted.length === 0;
+  permissions.querySelector('span')!.textContent = granted.length ? `Allowed this launch: ${granted.join(', ')}` : '';
+};
+
+const populateTaskProfiles = (config: LiminalConfig) => {
+  const select = $<HTMLSelectElement>('#task-profile');
+  select.innerHTML = '<option value="">Task · Auto</option>' + config.routing.taskRouting.tasks.map((task) => `<option value="${escapeHtml(task.id)}">${escapeHtml(task.id)} · ${task.id === 'design' ? 'Qwen → Codex' : task.provider === 'local' ? 'Qwen' : 'Codex'}</option>`).join('');
+};
+
+const populateSettings = (config: LiminalConfig) => {
+  currentConfig = structuredClone(config);
+  $<HTMLInputElement>('#setting-endpoint').value = config.model.local.baseUrl;
+  $<HTMLInputElement>('#setting-local-model').value = config.model.local.model;
+  const autoTemperature = $<HTMLInputElement>('#setting-temperature-auto');
+  const temperature = $<HTMLInputElement>('#setting-temperature');
+  autoTemperature.checked = config.model.local.autoDetectTemperature;
+  temperature.value = String(config.model.local.temperature);
+  temperature.disabled = autoTemperature.checked;
+  $('#temperature-detection').textContent = autoTemperature.checked
+    ? currentLocalHealth.temperature !== undefined ? `Detected ${currentLocalHealth.temperature} via /props.` : `Detection unavailable; using the ${config.model.local.temperature} fallback.`
+    : 'Manual override.';
+  $<HTMLInputElement>('#setting-max-tokens').value = String(config.model.local.maxTokens);
+  $<HTMLInputElement>('#setting-timeout-seconds').value = String(Math.round(config.model.local.requestTimeoutMs / 1000));
+  $<HTMLInputElement>('#setting-thinking').checked = config.model.local.enableThinking;
+  $<HTMLInputElement>('#setting-reasoning-effort').value = String(Math.max(0, reasoningEfforts.indexOf(config.model.local.reasoningEffort)));
+  updateReasoningEffortLabel();
+  $<HTMLInputElement>('#setting-task-routing').checked = config.routing.taskRouting.enabled;
+  $<HTMLSelectElement>('#setting-default-provider').value = config.routing.taskRouting.defaultProvider;
+  $<HTMLInputElement>('#setting-codex-enabled').checked = config.model.cloud.enabled;
+  $<HTMLInputElement>('#setting-codex-executable').value = config.model.cloud.executable;
+  $<HTMLInputElement>('#setting-codex-model').value = config.model.cloud.model ?? '';
+  $<HTMLInputElement>('#setting-cloud-approval').checked = config.routing.requireApprovalBeforeCloud;
+  const autoContext = $<HTMLInputElement>('#setting-context-auto');
+  const contextSize = $<HTMLInputElement>('#setting-context-size');
+  autoContext.checked = config.model.local.autoDetectContextSize;
+  contextSize.value = String(config.model.local.contextSize);
+  contextSize.disabled = autoContext.checked;
+  const reserved = (config.model.local.maxTokens || 4_096) + 4_096;
+  const available = Math.max(2_048, config.model.local.contextSize - reserved);
+  $('#context-detection').textContent = autoContext.checked
+    ? currentLocalHealth.contextSize ? `Detected ${currentLocalHealth.contextSize.toLocaleString()} tokens via /${currentLocalHealth.source}. About ${available.toLocaleString()} tokens remain after output and safety reserves.` : `Detection unavailable; using the ${config.model.local.contextSize.toLocaleString()} token fallback.`
+    : `Manual override. About ${available.toLocaleString()} tokens remain after output and safety reserves.`;
+  $('#task-routes').innerHTML = config.routing.taskRouting.tasks.map((task, index) => `<div class="task-route" data-route="${index}"><strong>${escapeHtml(task.id)}</strong>${task.id === 'design' ? '<span class="route-flow">Qwen → Codex</span>' : `<select aria-label="Provider for ${escapeHtml(task.id)}"><option value="local" ${task.provider === 'local' ? 'selected' : ''}>Qwen</option><option value="cloud" ${task.provider === 'cloud' ? 'selected' : ''}>Codex</option></select>`}<input aria-label="Keywords for ${escapeHtml(task.id)}" value="${escapeHtml(task.keywords.join(', '))}"/></div>`).join('');
+  const permissionPairs = [['read','Read files'],['git','Git'],['cloud','Cloud handoff']] as const;
+  $('#permission-settings').innerHTML = permissionPairs.map(([key,label]) => `<label>${label}<select data-permission="${key}"><option value="allow" ${config.permissions[key] === 'allow' ? 'selected' : ''}>Allow</option><option value="ask" ${config.permissions[key] === 'ask' ? 'selected' : ''}>Ask once</option><option value="deny" ${config.permissions[key] === 'deny' ? 'selected' : ''}>Deny</option></select></label>`).join('');
+  populateTaskProfiles(config);
+};
+
+const refreshInspection = async () => {
+  inspection = await window.liminal.inspectWorkspace();
+  $('#file-list').innerHTML = inspection.files.map((file) => `<button data-file="${escapeHtml(file)}">${escapeHtml(file)}</button>`).join('') || '<div class="panel-loading">This project has no visible files.</div>';
+  $('#file-list').querySelectorAll<HTMLButtonElement>('[data-file]').forEach((button) => button.addEventListener('click', async () => {
+    if (button.dataset.file?.endsWith('/')) return;
+    const preview = $<HTMLPreElement>('#file-preview'); preview.hidden = false; preview.textContent = 'Loading…';
+    try { preview.textContent = await window.liminal.readWorkspaceFile(button.dataset.file!); } catch (error) { preview.textContent = String(error); }
+  }));
+  $('#git-status').textContent = inspection.gitStatus;
+  $('#diff-content').textContent = inspection.diff || 'No unstaged changes.';
+};
+
+const applySnapshot = (value: DesktopSnapshot) => {
+  activeSessionId = value.activeSession?.id; currentUsage = value.activeSession?.usage; currentWorkspace = value.workspace; workspaceReady = value.workspaceSelected;
+  sessionsCache = value.sessions; allSessionsCache = value.allSessions; projectsCache = value.projects; currentLocalHealth = value.localHealth;
+  $('#workspace-name').textContent = value.workspaceName; $('#workspace-path').textContent = value.workspaceSelected ? value.workspace : 'No project selected';
+  $('#chat-title').textContent = value.activeSession?.title ?? 'New conversation';
+  $<HTMLSelectElement>('#mode').value = value.mode;
+  $('#composer-mode').textContent = value.mode === 'auto' ? 'Auto task routing' : value.mode === 'local' ? 'Local only' : 'Cloud · Codex';
+  $('#health-dot').classList.toggle('online', value.localHealth.ok);
+  $('#health-label').textContent = value.localHealth.ok ? 'Local model connected' : 'Local model offline';
+  renderGrantedPermissions(value.grantedPermissions);
+  $<HTMLButtonElement>('#new-chat').disabled = !workspaceReady;
+  renderSessions(); renderProjectMenu(); renderUsage(value.activeSession?.usage); populateSettings(value.config);
+  if (value.activeSession) renderMessages(value.activeSession.messages); else { messages.innerHTML = ''; messages.append(createEmpty()); }
+  queuedRuns = value.activeSession?.queuedRuns ?? []; renderQueue();
+  inspection = undefined;
+  setRunning(false);
+};
+
+const handleAgentEvent = (event: AgentEvent) => {
+  switch (event.type) {
+    case 'run-started':
+      activeActivityProvider = undefined;
+      runStartActivity = addActivity('Run started', event.mode);
+      if (!assistant) { assistant = addMessage('assistant'); assistant.classList.add('assistant-pending'); assistant.innerHTML = '<span class="pending-copy"><span class="mini-spinner" aria-hidden="true"></span><span>Working…</span></span>'; }
+      break;
+    case 'execution-plan': addExecutionPlan(event.phases); scrollEnd(); break;
+    case 'conceptual-design': finalizeReasoning(); addConceptualDesign(event.content); break;
+    case 'provider-selected':
+      activeActivityProvider = event.provider;
+      if (runStartActivity) setActivityProvider(runStartActivity, event.provider);
+      addActivity(`${event.provider === 'local' ? 'Qwen' : 'Codex'} selected`, event.reason, 'ok');
+      if (event.provider === 'cloud' && assistant?.classList.contains('assistant-pending')) assistant.innerHTML = '<span class="pending-copy"><span class="mini-spinner" aria-hidden="true"></span><span>Codex está trabajando…</span></span>';
+      break;
+    case 'context-status': break;
+    case 'context-compacted': addCompactionBlock(event); break;
+    case 'memory-updated': addMemoryBlock(event.summary); break;
+    case 'reasoning-delta':
+      if (!reasoningStarted) reasoningStarted = Date.now();
+      reasoningText += event.delta;
+      if (!reasoningLive) {
+        reasoningLive = document.createElement('details');
+        reasoningLive.className = 'reasoning-block';
+        reasoningLive.innerHTML = '<summary>Thinking…</summary><pre></pre>';
+        if (assistant) messages.insertBefore(reasoningLive, assistant); else messages.append(reasoningLive);
+      }
+      reasoningLive.querySelector('summary')!.textContent = `Thinking… ${formatDuration(Date.now() - reasoningStarted)}`;
+      reasoningLive.querySelector('pre')!.textContent = reasoningText;
+      scrollEnd(); break;
+    case 'progress': addCodexProgress(event.message); scrollEnd(); break;
+    case 'provider-tool': addToolBlock(event.name, event.input, { ok: event.ok, output: event.output, truncated: false, ...(event.ok ? {} : { errorKind: 'execution' as const }) }); break;
+    case 'text-delta':
+      assistant ??= addMessage('assistant'); assistant.classList.remove('assistant-pending'); assistantText += event.delta; assistant.textContent = assistantText; scrollEnd(); break;
+    case 'iteration-completed':
+      if (event.provider === 'local') {
+        addLocalProgress(event.message);
+        if (event.message.trim()) { assistant?.remove(); assistantText = ''; assistant = addMessage('assistant'); assistant.classList.add('assistant-pending'); assistant.innerHTML = '<span class="pending-copy"><span class="mini-spinner" aria-hidden="true"></span><span>Qwen está trabajando…</span></span>'; }
+        if (reasoningText && !reasoningText.endsWith('\n\n')) reasoningText += '\n\n';
+      }
+      break;
+    case 'finalization-started':
+      addActivity('Preparing final summary', 'Tool iteration limit reached; tools are disabled for this closing response.', 'tool');
+      assistant ??= addMessage('assistant'); assistant.classList.add('assistant-pending'); assistant.innerHTML = '<span class="pending-copy"><span class="mini-spinner" aria-hidden="true"></span><span>Qwen está preparando el resumen final…</span></span>';
+      assistantText = '';
+      break;
+    case 'tool-started': addActivity(event.name, JSON.stringify(event.input, null, 2), 'tool'); break;
+    case 'tool-finished': addActivity(event.result.ok ? `${event.name} completed` : `${event.name} failed`, event.result.output, event.result.ok ? 'ok' : 'error'); addToolBlock(event.name, event.input, event.result); break;
+    case 'routing': addActivity(event.event.to === 'cloud' ? 'Routed to Codex' : 'Continuing with Qwen', event.event.reason, 'tool'); break;
+    case 'usage-updated': renderUsage(event.usage); break;
+    case 'verification': addActivity(event.skipped ? 'Verification skipped' : event.ok ? 'Changes verified' : 'Verification failed', event.message, event.ok ? 'ok' : 'error'); break;
+    case 'error': finalizeReasoning(); finalizeCodexProgress(); finalizeLocalProgress(); addActivity('Run error', event.message, 'error'); renderRunError(event.message); break;
+    case 'run-finished': finalizeReasoning(); finalizeCodexProgress(event.result); finalizeLocalProgress(); if (!assistant) assistant = addMessage('assistant'); assistant.classList.remove('assistant-pending'); if (!assistantText && event.result) assistantText = event.result; assistant.innerHTML = renderMarkdown(assistantText || event.result); addActivity('Run complete', event.provider, 'ok'); break;
+    default: break;
+  }
+};
+
+window.liminal.onEvent((value) => {
+  if (value.type === 'agent') handleAgentEvent(value.event);
+  if (value.type === 'run-state') { setRunning(value.running); if (!running) { assistant = undefined; assistantText = ''; prompt.focus(); } }
+  if (value.type === 'queue-updated') { queuedRuns = value.queuedRuns; renderQueue(); }
+  if (value.type === 'queued-run-started') {
+    queuedRuns = (queuedRuns ?? []).filter((run) => run.id !== value.run.id); renderQueue();
+    autoFollow = true; addMessage('user', value.run.objective); assistant = undefined; assistantText = ''; reasoningText = '';
+  }
+  if (value.type === 'session') { activeSessionId = value.session.id; $('#chat-title').textContent = value.session.title; currentUsage = value.session.usage; renderUsage(currentUsage); void window.liminal.snapshot().then((snapshot) => { sessionsCache = snapshot.sessions; allSessionsCache = snapshot.allSessions; projectsCache = snapshot.projects; renderSessions(); renderProjectMenu(); }); }
+  if (value.type === 'approval') {
+    approval.hidden = false; approval.innerHTML = `<strong>Allow ${escapeHtml(value.request.permission)} for this launch?</strong><p>${escapeHtml(value.request.tool)} · ${escapeHtml(value.request.reason)}</p><div class="approval-actions"><button class="approve">Allow</button><button class="deny">Deny</button></div>`;
+    if (value.request.tool === 'codex_quota_fallback') approval.innerHTML = `<strong>Codex no tiene cuota disponible</strong><p>¿Quieres continuar esta ejecución con Qwen o detenerla?</p><div class="approval-actions"><button class="approve">Continuar con Qwen</button><button class="deny">Detener</button></div>`;
+    const decide = (approved: boolean) => {
+      approval.hidden = true; approval.innerHTML = '';
+      void window.liminal.resolveApproval(value.id, approved)
+        .then(() => window.liminal.snapshot())
+        .then((snapshot) => renderGrantedPermissions(snapshot.grantedPermissions))
+        .catch((error) => addActivity('Approval failed', String(error), 'error'));
+      addActivity(approved ? 'Permission allowed' : 'Permission denied', value.request.permission, approved ? 'ok' : 'error');
+    };
+    approval.querySelector('.approve')?.addEventListener('click', () => decide(true)); approval.querySelector('.deny')?.addEventListener('click', () => decide(false));
+  }
+});
+
+const switchPanel = async (id: string) => {
+  document.querySelectorAll('.panel-view').forEach((view) => view.classList.toggle('active', view.id === id));
+  document.querySelectorAll<HTMLButtonElement>('[data-panel]').forEach((button) => button.classList.toggle('active', button.dataset.panel === id));
+  $('#panel-title').textContent = ({'activity-view':'Activity','files-view':'Files','diff-view':'Changes','usage-view':'Usage','settings-view':'Settings'} as Record<string,string>)[id] ?? 'Workspace';
+  if ((id === 'files-view' || id === 'diff-view') && !inspection) await refreshInspection();
+};
+
+const beginRun = async (objective: string, task?: string, showUser = true) => {
+  if (!workspaceReady) return;
+  if (running) {
+    try { await window.liminal.startRun(objective, task); prompt.value = ''; resizePrompt(); prompt.focus(); }
+    catch (error) { addActivity('Could not queue message', error instanceof Error ? error.message : String(error), 'error'); }
+    return;
+  }
+  lastRun = { objective, ...(task ? { task } : {}) };
+  document.querySelectorAll('[data-retry-run]').forEach((button) => button.remove());
+  setRunning(true);
+  autoFollow = true; const optimisticMessage = showUser ? addMessage('user', objective) : undefined; assistant = undefined; assistantText = ''; reasoningText = '';
+  if (showUser) { prompt.value = ''; resizePrompt(); }
+  try { await window.liminal.startRun(objective, task); }
+  catch (error) {
+    optimisticMessage?.remove();
+    const detail = error instanceof Error ? error.message : String(error);
+    addActivity('Could not start', detail, 'error');
+    assistant = undefined; renderRunError(`I couldn't start it: ${detail}`);
+    if (showUser) { prompt.value = objective; resizePrompt(); }
+    setRunning(false); prompt.focus();
+  }
+};
+$('#composer').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const objective = prompt.value.trim(); if (!objective) return;
+  void beginRun(objective, $<HTMLSelectElement>('#task-profile').value || undefined);
+});
+messages.addEventListener('click', (event) => {
+  const button = (event.target as Element).closest<HTMLButtonElement>('[data-retry-run]');
+  if (!button || running || !lastRun) return;
+  const request = lastRun; button.remove(); void beginRun(request.objective, request.task, false);
+});
+messages.addEventListener('click', (event) => {
+  const button = (event.target as Element).closest<HTMLButtonElement>('[data-delete-message]');
+  if (!button || running) return;
+  if (!window.confirm('Delete this message from the conversation history?')) return;
+  void window.liminal.deleteMessage(button.dataset.deleteMessage!).then(applySnapshot).catch((error) => addActivity('Could not delete message', String(error), 'error'));
+});
+messages.addEventListener('click', (event) => {
+  const button = (event.target as Element).closest<HTMLButtonElement>('[data-retry-cloud]');
+  if (!button || running || !lastRun) return;
+  const request = lastRun; button.closest('.run-recovery')?.remove();
+  void window.liminal.setMode('cloud').then((mode) => {
+    $<HTMLSelectElement>('#mode').value = mode;
+    $('#composer-mode').textContent = 'Cloud · Codex';
+    return beginRun(request.objective, request.task, false);
+  }).catch((error) => addActivity('Could not escalate', String(error), 'error'));
+});
+cancelButton.addEventListener('click', () => { if (running) void window.liminal.cancelRun(); });
+messages.addEventListener('click', (event) => {
+  const button = (event.target as Element).closest<HTMLButtonElement>('[data-remove-queued]');
+  if (!button) return;
+  void window.liminal.removeQueuedRun(button.dataset.removeQueued!).catch((error) => addActivity('Could not remove queued message', String(error), 'error'));
+});
+prompt.addEventListener('input', resizePrompt);
+messages.addEventListener('scroll', () => { autoFollow = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 80; }, { passive: true });
+prompt.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); $<HTMLFormElement>('#composer').requestSubmit(); } });
+$('#session-search').addEventListener('input', () => renderSessions());
+$('#scope-project').addEventListener('click', () => setSidebarScope('project'));
+$('#scope-chats').addEventListener('click', () => setSidebarScope('chats'));
+$('#new-chat').addEventListener('click', async () => applySnapshot(await window.liminal.newSession()));
+$('#project-picker-toggle').addEventListener('click', toggleProjectMenu);
+$('#open-workspace').addEventListener('click', async () => { closeProjectMenu(); const value = await window.liminal.openWorkspace(); if (value) { setSidebarScope('project'); applySnapshot(value); } });
+document.addEventListener('click', (event) => { if (!(event.target as Element).closest('.project-picker')) closeProjectMenu(); });
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !$('#project-menu').hidden) { closeProjectMenu(); $<HTMLButtonElement>('#project-picker-toggle').focus(); } });
+$('#activity-toggle').addEventListener('click', () => { const panel = $('#activity'); const open = panel.classList.toggle('open'); $('#activity-toggle').setAttribute('aria-expanded', String(open)); });
+$('#activity-close').addEventListener('click', () => { $('#activity').classList.remove('open'); $('#activity-toggle').setAttribute('aria-expanded', 'false'); $('#activity-toggle').focus(); });
+$('#permissions-clear').addEventListener('click', async () => applySnapshot(await window.liminal.clearPermissions()));
+document.querySelectorAll<HTMLButtonElement>('[data-panel]').forEach((button) => button.addEventListener('click', () => void switchPanel(button.dataset.panel!)));
+$<HTMLSelectElement>('#mode').addEventListener('change', async (event) => { const mode = await window.liminal.setMode((event.target as HTMLSelectElement).value as ModelMode); $('#composer-mode').textContent = mode === 'auto' ? 'Auto task routing' : mode === 'local' ? 'Local only' : 'Cloud · Codex'; });
+$('#test-local').addEventListener('click', async () => {
+  $('#connection-result').textContent = 'Testing…';
+  try {
+    const result = await window.liminal.testLocal({ baseUrl: $<HTMLInputElement>('#setting-endpoint').value, model: $<HTMLInputElement>('#setting-local-model').value });
+    $('#connection-result').textContent = result.ok ? `Qwen is connected${result.contextSize ? ` · ${result.contextSize.toLocaleString()} context tokens` : ''}${result.temperature !== undefined ? ` · temperature ${result.temperature}` : ''}.` : `Connection failed: ${result.detail ?? 'unknown error'}`;
+    if (result.contextSize && $<HTMLInputElement>('#setting-context-auto').checked) {
+      $<HTMLInputElement>('#setting-context-size').value = String(result.contextSize);
+      $('#context-detection').textContent = `Detected ${result.contextSize.toLocaleString()} tokens via /${result.source}. Save settings to use it.`;
+    }
+    if (result.temperature !== undefined && $<HTMLInputElement>('#setting-temperature-auto').checked) {
+      $<HTMLInputElement>('#setting-temperature').value = String(result.temperature);
+      $('#temperature-detection').textContent = `Detected ${result.temperature} via /props. Save settings to use it.`;
+    }
+  } catch (error) { $('#connection-result').textContent = error instanceof Error ? error.message : String(error); }
+});
+$<HTMLInputElement>('#setting-context-auto').addEventListener('change', (event) => {
+  const automatic = (event.target as HTMLInputElement).checked;
+  $<HTMLInputElement>('#setting-context-size').disabled = automatic;
+  $('#context-detection').textContent = automatic ? 'The active llama.cpp context will be detected when settings are saved.' : 'Manual override enabled. Enter the context window started by llama.cpp.';
+});
+$<HTMLInputElement>('#setting-temperature-auto').addEventListener('change', (event) => {
+  const automatic = (event.target as HTMLInputElement).checked;
+  $<HTMLInputElement>('#setting-temperature').disabled = automatic;
+  $('#temperature-detection').textContent = automatic ? 'The active llama.cpp temperature will be detected when settings are saved.' : 'Manual override enabled.';
+});
+$<HTMLInputElement>('#setting-reasoning-effort').addEventListener('input', updateReasoningEffortLabel);
+$('#settings-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const next = structuredClone(currentConfig);
+  next.model.local.baseUrl = $<HTMLInputElement>('#setting-endpoint').value;
+  next.model.local.model = $<HTMLInputElement>('#setting-local-model').value;
+  next.model.local.autoDetectTemperature = $<HTMLInputElement>('#setting-temperature-auto').checked;
+  next.model.local.temperature = Number($<HTMLInputElement>('#setting-temperature').value);
+  next.model.local.maxTokens = Number($<HTMLInputElement>('#setting-max-tokens').value);
+  next.model.local.requestTimeoutMs = Number($<HTMLInputElement>('#setting-timeout-seconds').value) * 1000;
+  next.model.local.enableThinking = $<HTMLInputElement>('#setting-thinking').checked;
+  next.model.local.reasoningEffort = reasoningEfforts[Number($<HTMLInputElement>('#setting-reasoning-effort').value)] ?? 'balanced';
+  next.model.local.autoDetectContextSize = $<HTMLInputElement>('#setting-context-auto').checked;
+  next.model.local.contextSize = Number($<HTMLInputElement>('#setting-context-size').value);
+  next.model.cloud.enabled = $<HTMLInputElement>('#setting-codex-enabled').checked;
+  next.model.cloud.executable = $<HTMLInputElement>('#setting-codex-executable').value;
+  const cloudModel = $<HTMLInputElement>('#setting-codex-model').value.trim();
+  if (cloudModel) next.model.cloud.model = cloudModel; else delete next.model.cloud.model;
+  next.routing.requireApprovalBeforeCloud = $<HTMLInputElement>('#setting-cloud-approval').checked;
+  next.routing.taskRouting.enabled = $<HTMLInputElement>('#setting-task-routing').checked;
+  next.routing.taskRouting.defaultProvider = $<HTMLSelectElement>('#setting-default-provider').value as 'local' | 'cloud';
+  next.routing.taskRouting.tasks = [...document.querySelectorAll<HTMLElement>('[data-route]')].map((row, index) => { const task = next.routing.taskRouting.tasks[index]!; return { ...task, provider: task.id === 'design' ? 'cloud' as const : row.querySelector('select')!.value as 'local'|'cloud', keywords: row.querySelector('input')!.value.split(',').map((value) => value.trim()).filter(Boolean) }; });
+  document.querySelectorAll<HTMLSelectElement>('[data-permission]').forEach((select) => { (next.permissions as unknown as Record<string,string>)[select.dataset.permission!] = select.value; });
+  next.permissions.fileEdits = 'allow';
+  next.permissions.shell = 'allow';
+  $('#settings-result').textContent = 'Saving…';
+  try { applySnapshot(await window.liminal.saveConfig(next)); $('#settings-result').textContent = 'Saved'; } catch (error) { $('#settings-result').textContent = error instanceof Error ? error.message : String(error); }
+});
+wireSuggestions();
+void window.liminal.snapshot().then(applySnapshot).catch((error) => addActivity('Startup failed', String(error), 'error'));
+

@@ -1,0 +1,20 @@
+{
+  "id": "baseline-temperature-parser-v1",
+  "prompt": "Implement the missing parseTemperature function in src/temperature.js. Preserve the existing API. It must accept finite numbers and strings containing a number followed by C, F, °C, or °F (case-insensitive), normalize the result to Celsius, and reject malformed or non-finite input with a TypeError. Run the tests and briefly report what changed.",
+  "workspace": "fixtures/temperature-parser",
+  "runs": 3,
+  "mode": "local",
+  "task": "implementation",
+  "verification": {
+    "command": "npm test",
+    "timeoutMs": 60000
+  },
+  "runner": {
+    "kind": "liminal"
+  },
+  "labels": {
+    "suite": "baseline",
+    "taskVersion": "1",
+    "agentVersion": "reasoning-replay-v1"
+  }
+}

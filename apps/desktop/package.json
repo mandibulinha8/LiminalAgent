@@ -1,0 +1,13 @@
+{
+  "name": "@liminal/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.mjs",
+  "dependencies": {
+    "@liminal/config": "workspace:*",
+    "@liminal/core": "workspace:*",
+    "@liminal/providers": "workspace:*",
+    "@liminal/shared": "workspace:*"
+  }
+}

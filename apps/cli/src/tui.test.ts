@@ -91,7 +91,7 @@ describe('native TUI frame', () => {
     tui.onEvent({ type: 'text-delta', provider: 'local', delta: 'done' });
     expect(tui.snapshot().thinking).toBeUndefined(); expect(tui.snapshot().scrollOffset).toBe(0);
 
-    tui.onEvent({ type: 'context-status', characters: 10, maximum: 100, messages: 1 });
+    tui.onEvent({ type: 'context-status', characters: 10, maximum: 100, messages: 1, originalMessages: 1, compacted: false });
     tui.onEvent({ type: 'reasoning-delta', provider: 'local', delta: 'retry thought' });
     tui.onEvent({ type: 'error', message: 'cancelled', recoverable: false });
     expect(tui.snapshot().thinking).toBeUndefined();

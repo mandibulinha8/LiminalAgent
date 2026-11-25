@@ -1,8 +1,11 @@
 node_modules/
+*.tsbuildinfo
 dist/
 coverage/
 release/
 .liminal/
+benchmarks/results/
+.impeccable/review/
 *.log
 .env
 .env.*

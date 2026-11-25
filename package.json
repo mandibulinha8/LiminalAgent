@@ -4,8 +4,15 @@
   "private": true,
   "license": "UNLICENSED",
   "type": "module",
-  "bin": { "liminal": "release/liminal.mjs" },
-  "files": ["release/liminal.mjs", "README.md", "CHANGELOG.md", "liminal.config.example.json"],
+  "bin": {
+    "liminal": "release/liminal.mjs"
+  },
+  "files": [
+    "release/liminal.mjs",
+    "README.md",
+    "CHANGELOG.md",
+    "liminal.config.example.json"
+  ],
   "packageManager": "pnpm@10.20.0",
   "engines": {
     "node": ">=22"
@@ -20,7 +27,11 @@
     "bundle": "esbuild apps/cli/src/index.ts --bundle --platform=node --target=node22 --format=esm --external:commander --external:pino --external:zod --outfile=release/liminal.mjs",
     "package:cli": "pnpm build && pnpm bundle && pnpm pack --pack-destination release",
     "dev": "tsx apps/cli/src/index.ts",
-    "start": "node apps/cli/dist/index.js"
+    "start": "node apps/cli/dist/index.js",
+    "desktop:build": "node apps/desktop/scripts/build.mjs",
+    "desktop:dev": "pnpm desktop:build && node apps/desktop/scripts/dev.mjs",
+    "desktop:package:win": "pnpm desktop:build && electron-builder --projectDir apps/desktop/dist --config ../electron-builder.yml --win nsis portable --x64",
+    "benchmark": "tsx apps/benchmark/src/index.ts"
   },
   "dependencies": {
     "commander": "^14.0.2",
@@ -30,9 +41,12 @@
   "devDependencies": {
     "@eslint/js": "^9.39.1",
     "@types/node": "^24.10.1",
+    "electron": "^45.4.1",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.27.7",
     "eslint": "^9.39.1",
     "prettier": "^3.6.2",
+    "tslib": "^2.9.1",
     "tsx": "^4.20.6",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.46.4",

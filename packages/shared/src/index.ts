@@ -15,6 +15,7 @@ export interface Message {
   createdAt: string;
   toolCallId?: string;
   toolCalls?: ToolCall[];
+  reasoningContent?: string;
   metadata?: Record<string, unknown>;
 }
 
@@ -47,12 +48,15 @@ export interface GenerationRequest {
 export type ProviderEvent =
   | { type: 'text-delta'; delta: string }
   | { type: 'reasoning-delta'; delta: string }
+  | { type: 'progress'; message: string }
+  | { type: 'provider-tool'; name: string; input: unknown; output: string; ok: boolean }
   | { type: 'tool-call-delta'; index: number; id?: string; name?: string; arguments?: string }
   | { type: 'usage'; usage: Usage }
   | { type: 'done'; finishReason?: string };
 
 export interface GenerationResult {
   content: string;
+  reasoningContent?: string;
   toolCalls: ToolCall[];
   usage?: Usage;
   finishReason?: string;
@@ -96,6 +100,7 @@ export interface ApprovalRequest {
   permission: PermissionKind;
   input: unknown;
   reason: string;
+  remember?: boolean;
 }
 
 export interface ApprovalHandler {
@@ -106,6 +111,8 @@ export interface ApprovalHandler {
 export interface CloudHandoff {
   objective: string;
   project: string;
+  summary?: string;
+  conversation?: string[];
   relevantFiles: string[];
   completedWork: string[];
   gitDiff: string;
@@ -133,6 +140,22 @@ export interface UsageLedger {
   completed: boolean;
 }
 
+export interface MemoryEntry {
+  at: string;
+  objective: string;
+  outcome: string;
+  provider: ProviderKind;
+  tools: string[];
+  verification: string[];
+}
+
+export interface QueuedRun {
+  id: string;
+  objective: string;
+  task?: string;
+  createdAt: string;
+}
+
 export interface Session {
   schemaVersion: 1;
   id: string;
@@ -144,22 +167,31 @@ export interface Session {
   messages: Message[];
   routing: RoutingEvent[];
   toolSummaries: string[];
-  taskState: { objective?: string; facts: string[]; unresolvedErrors: string[]; verifiedOutcomes: string[] };
+  queuedRuns?: QueuedRun[];
+  taskState: { objective?: string; facts: string[]; unresolvedErrors: string[]; verifiedOutcomes: string[]; contextSummary?: string; summaryCursor?: number; memoryEntries?: MemoryEntry[] };
   usage: UsageLedger;
 }
 
 export type AgentEvent =
   | { type: 'run-started'; sessionId: string; mode: ModelMode }
+  | { type: 'execution-plan'; phases: Array<{ label: string; provider: ProviderKind }> }
+  | { type: 'conceptual-design'; content: string }
   | { type: 'provider-selected'; provider: ProviderKind; reason: string }
   | { type: 'text-delta'; provider: ProviderKind; delta: string }
   | { type: 'reasoning-delta'; provider: ProviderKind; delta: string }
+  | { type: 'progress'; provider: ProviderKind; message: string }
+  | { type: 'provider-tool'; provider: ProviderKind; name: string; input: unknown; output: string; ok: boolean }
+  | { type: 'iteration-completed'; provider: ProviderKind; message: string; hasToolCalls: boolean }
+  | { type: 'finalization-started'; provider: ProviderKind; reason: 'iteration-limit' }
   | { type: 'tool-started'; name: string; input: unknown }
   | { type: 'approval-required'; request: ApprovalRequest }
-  | { type: 'tool-finished'; name: string; result: ToolResult }
+  | { type: 'tool-finished'; name: string; input: unknown; result: ToolResult }
   | { type: 'routing'; event: RoutingEvent }
-  | { type: 'context-status'; characters: number; maximum: number; messages: number }
+  | { type: 'context-status'; characters: number; maximum: number; messages: number; originalMessages: number; compacted: boolean }
+  | { type: 'context-compacted'; summary: string; source: 'local' | 'cloud'; messages: number }
+  | { type: 'memory-updated'; summary: string; entries: number }
   | { type: 'usage-updated'; usage: UsageLedger }
-  | { type: 'verification'; message: string; ok: boolean }
+  | { type: 'verification'; message: string; ok: boolean; skipped?: boolean }
   | { type: 'error'; message: string; recoverable: boolean }
   | { type: 'run-finished'; sessionId: string; result: string; provider: ProviderKind };
 

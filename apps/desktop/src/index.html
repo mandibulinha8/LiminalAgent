@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Liminal</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="Conversations">
+        <div class="brand-row">
+          <div class="brand-mark"><img src="./assets/liminalsmall.png" alt="" /></div>
+          <strong>Liminal</strong>
+        </div>
+        <button class="new-chat" id="new-chat">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>New chat
+        </button>
+        <div class="sidebar-scope" role="tablist" aria-label="Conversation scope">
+          <button id="scope-project" class="active" role="tab" aria-selected="true">Project</button
+          ><button id="scope-chats" role="tab" aria-selected="false">Chats</button>
+        </div>
+        <div class="project-picker">
+          <button
+            class="workspace"
+            id="project-picker-toggle"
+            aria-haspopup="menu"
+            aria-expanded="false"
+          >
+            <span><small>PROJECT</small><strong id="workspace-name">Loading…</strong></span
+            ><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
+          </button>
+          <div class="project-menu" id="project-menu" role="menu" hidden>
+            <button id="open-workspace" role="menuitem">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg
+              ><span>Open new project…</span>
+            </button>
+            <div id="known-projects"></div>
+          </div>
+        </div>
+        <div class="section-label" id="session-heading">PROJECT CHATS</div>
+        <input
+          id="session-search"
+          class="session-search"
+          type="search"
+          placeholder="Search project chats"
+          aria-label="Search conversations"
+        />
+        <nav id="sessions" class="sessions"></nav>
+        <div class="sidebar-footer">
+          <span class="health-dot" id="health-dot"></span
+          ><span id="health-label">Checking local model</span>
+        </div>
+      </aside>
+      <main class="conversation">
+        <header class="topbar">
+          <div>
+            <h1 id="chat-title">New conversation</h1>
+            <p id="workspace-path"></p>
+          </div>
+          <div class="topbar-actions">
+            <select id="task-profile" aria-label="Task profile">
+              <option value="">Task · Auto</option></select
+            ><button id="activity-toggle" aria-label="Toggle workspace panel" aria-expanded="false">
+              <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h13" /></svg></button
+            ><select id="mode" aria-label="Model routing mode">
+              <option value="auto">Auto · task routing</option>
+              <option value="local">Local only</option>
+              <option value="cloud">Cloud · Codex</option>
+            </select>
+          </div>
+        </header>
+        <div class="messages" id="messages" aria-live="polite">
+          <section class="empty-state" id="empty-state">
+            <img class="hero-logo" src="./assets/liminallogo.png" alt="Liminal" />
+            <h2>What are we building?</h2>
+            <p>
+              Liminal works inside your project, keeps routine work local, and asks before
+              consequential actions.
+            </p>
+            <div class="suggestions">
+              <button
+                data-prompt="Analyze this repository and explain its architecture. Do not modify files."
+              >
+                Understand this codebase<span>Map architecture and boundaries</span></button
+              ><button
+                data-prompt="Find the highest-impact improvement in this project and propose an implementation plan."
+              >
+                Plan an improvement<span>Inspect first, then propose</span>
+              </button>
+            </div>
+          </section>
+        </div>
+        <div class="approval" id="approval" role="alert" aria-live="assertive" hidden></div>
+        <form class="composer" id="composer">
+          <textarea
+            id="prompt"
+            rows="1"
+            placeholder="Ask Liminal to work in this project…"
+            aria-label="Message Liminal"
+          ></textarea>
+          <div class="composer-meta">
+            <span><span class="mini-dot"></span><span id="composer-mode">Auto routing</span></span>
+            <div class="composer-actions">
+              <button
+                type="button"
+                id="cancel-run"
+                aria-label="Cancel current run"
+                title="Cancel current run"
+                hidden
+              >
+                <svg viewBox="0 0 24 24">
+                  <rect x="7" y="7" width="10" height="10" rx="1" />
+                </svg></button
+              ><button type="submit" id="send" aria-label="Send message">
+                <svg viewBox="0 0 24 24"><path d="m5 12 7-7 7 7M12 5v14" /></svg>
+              </button>
+            </div>
+          </div>
+        </form>
+        <p class="disclaimer">
+          Liminal can make mistakes. Review code and commands before approval.
+        </p>
+      </main>
+      <aside class="activity" id="activity" aria-label="Workspace panel">
+        <header>
+          <h2 id="panel-title">Activity</h2>
+          <div class="activity-heading">
+            <span id="run-status">Ready</span
+            ><button id="activity-close" aria-label="Close workspace panel">
+              <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" /></svg>
+            </button>
+          </div>
+        </header>
+        <nav class="panel-tabs" aria-label="Workspace tools">
+          <button class="active" data-panel="activity-view">Activity</button
+          ><button data-panel="files-view">Files</button><button data-panel="diff-view">Diff</button
+          ><button data-panel="usage-view">Usage</button
+          ><button data-panel="settings-view">Settings</button>
+        </nav>
+        <section id="activity-view" class="panel-view active">
+          <div id="permissions" class="permissions" hidden>
+            <span></span><button id="permissions-clear">Reset</button>
+          </div>
+          <div
+            id="activity-list"
+            class="activity-list"
+            role="log"
+            aria-live="polite"
+            aria-relevant="additions"
+          >
+            <div class="activity-empty">Tools, routing, and verification will appear here.</div>
+          </div>
+        </section>
+        <section id="files-view" class="panel-view">
+          <div class="panel-loading">Files from the selected project appear here.</div>
+          <div id="file-list" class="file-list"></div>
+          <pre id="file-preview" class="code-preview" hidden></pre>
+        </section>
+        <section id="diff-view" class="panel-view">
+          <pre id="git-status" class="git-status"></pre>
+          <pre id="diff-content" class="code-preview"></pre>
+        </section>
+        <section id="usage-view" class="panel-view">
+          <div id="usage-content" class="usage-content"></div>
+        </section>
+        <section id="settings-view" class="panel-view settings-view">
+          <form id="settings-form">
+            <fieldset>
+              <legend>Local model</legend>
+              <label>Endpoint<input id="setting-endpoint" type="url" required /></label
+              ><label>Model<input id="setting-local-model" required /></label>
+              <label class="check"
+                ><input id="setting-temperature-auto" type="checkbox" /> Auto-detect llama.cpp
+                temperature</label
+              >
+              <div class="form-grid">
+                <label
+                  >Temperature<input
+                    id="setting-temperature"
+                    type="number"
+                    min="0"
+                    max="2"
+                    step="0.1" /></label
+                ><label
+                  >Max output tokens<input id="setting-max-tokens" type="number" min="0"
+                /></label>
+              </div>
+              <p id="temperature-detection" class="form-help"></p>
+              <p class="form-help">
+                Set max output tokens to 0 to let llama.cpp finish naturally. A positive value is a
+                hard output limit and can truncate a response.
+              </p>
+              <label
+                >Connection timeout · seconds<input
+                  id="setting-timeout-seconds"
+                  type="number"
+                  min="10"
+                  max="3600"
+                  step="10"
+                  required
+              /></label>
+              <p class="form-help">
+                Only limits how long Liminal waits for llama.cpp to accept a new request. Once Qwen
+                starts responding, thinking and generation have no time limit.
+              </p>
+              <label class="check"
+                ><input id="setting-thinking" type="checkbox" /> Enable reasoning</label
+              >
+              <div class="reasoning-setting">
+                <div class="range-heading">
+                  <span>Reasoning effort</span
+                  ><output id="reasoning-effort-label" for="setting-reasoning-effort"
+                    >Balanced</output
+                  >
+                </div>
+                <input
+                  id="setting-reasoning-effort"
+                  type="range"
+                  min="0"
+                  max="2"
+                  step="1"
+                  value="1"
+                  aria-label="Qwen reasoning effort"
+                />
+                <div class="range-scale" aria-hidden="true">
+                  <span>Low</span><span>Balanced</span><span>High</span>
+                </div>
+                <p id="reasoning-effort-help" class="form-help"></p>
+              </div>
+              <button id="test-local" type="button" class="secondary-action">
+                Test Qwen connection
+              </button>
+              <p id="connection-result" class="form-help"></p>
+            </fieldset>
+            <fieldset>
+              <legend>Task routing</legend>
+              <label class="check"
+                ><input id="setting-task-routing" type="checkbox" /> Route Auto mode by task</label
+              ><label
+                >Default provider<select id="setting-default-provider">
+                  <option value="local">Qwen · local</option>
+                  <option value="cloud">Codex · cloud</option>
+                </select></label
+              >
+              <div id="task-routes" class="task-routes"></div>
+            </fieldset>
+            <fieldset>
+              <legend>Permissions</legend>
+              <p class="form-help permission-note">
+                File edits and safe commands are always allowed inside the selected project.
+                Destructive commands remain blocked. Other permissions stay configurable.
+              </p>
+              <div id="permission-settings" class="permission-settings"></div>
+            </fieldset>
+            <fieldset>
+              <legend>Codex</legend>
+              <label class="check"
+                ><input id="setting-codex-enabled" type="checkbox" /> Enable Codex</label
+              ><label>Executable<input id="setting-codex-executable" /></label
+              ><label
+                >Model override<input
+                  id="setting-codex-model"
+                  placeholder="Use Codex default" /></label
+              ><label class="check"
+                ><input id="setting-cloud-approval" type="checkbox" /> Require approval before
+                cloud</label
+              >
+            </fieldset>
+            <fieldset>
+              <legend>Context</legend>
+              <label class="check"
+                ><input id="setting-context-auto" type="checkbox" /> Auto-detect llama.cpp
+                context</label
+              ><label
+                >Context window · tokens<input
+                  id="setting-context-size"
+                  type="number"
+                  min="2048"
+                  step="1024"
+              /></label>
+              <p id="context-detection" class="form-help"></p>
+            </fieldset>
+            <div class="settings-actions">
+              <button type="submit" class="primary-action">Save settings</button
+              ><span id="settings-result" role="status"></span>
+            </div>
+          </form>
+        </section>
+      </aside>
+    </div>
+    <script src="./renderer.js"></script>
+  </body>
+</html>
