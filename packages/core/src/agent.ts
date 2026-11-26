@@ -59,7 +59,10 @@ export class AgentEngine {
     this.emit({ type: 'run-started', sessionId: session.id, mode: session.mode });
     const state: RoutingState = { localAttempts: 0, escalated: false, consecutiveNoProgress: 0, verificationFailures: 0 };
     const selection = options?.provider ? { provider: options.provider, task: options.task ?? 'confirmed-phase', reason: `confirmed execution phase → ${options.provider}` } : this.router.select(objective, options?.task);
-    const hybridDesign = !options?.phase && this.router.getMode() === 'auto' && isInterfaceDesignTask(objective, selection.task);
+    // An explicitly assigned provider is a hard boundary. In particular, an
+    // orchestrated Local phase must never be rewritten to Cloud by the
+    // automatic UI-design route (or any later escalation).
+    const hybridDesign = !options?.provider && !options?.phase && this.router.getMode() === 'auto' && isInterfaceDesignTask(objective, selection.task);
     let providerKind: ProviderKind = hybridDesign ? 'cloud' : selection.provider;
     if (!options?.phase && (hybridDesign || needsExecutionPlan(objective, selection.task))) this.emit({ type: 'execution-plan', phases: [
       { label: hybridDesign ? 'Definir la dirección conceptual de la interfaz' : 'Inspeccionar el proyecto y las restricciones afectadas', provider: hybridDesign ? 'local' : providerKind },
@@ -177,9 +180,7 @@ export class AgentEngine {
         session.messages.push(message('assistant', result.content, { metadata: { provider: 'cloud' } }));
         const verification = await this.inspectChanges(session, options?.signal);
         session.taskState.verifiedOutcomes.push(verification);
-        const memory = this.updateIncrementalMemory(session, objective, result.content, 'cloud', toolSummaryStart, verificationStart);
-        session.messages.push(message('system', memory.latest, { metadata: { kind: 'memory-update' } }));
-        this.emit({ type: 'memory-updated', summary: memory.latest, entries: memory.entries });
+        this.maybeUpdateIncrementalMemory(session, objective, result.content, 'cloud', toolSummaryStart, verificationStart);
         session.usage.completed = true;
         await this.deps.sessions.save(session);
         this.emit({ type: 'run-finished', sessionId: session.id, result: result.content, provider: 'cloud' });
@@ -235,9 +236,7 @@ export class AgentEngine {
       }
 
       if (result.content.trim()) {
-        const memory = this.updateIncrementalMemory(session, objective, result.content, 'local', toolSummaryStart, verificationStart);
-        session.messages.push(message('system', memory.latest, { metadata: { kind: 'memory-update' } }));
-        this.emit({ type: 'memory-updated', summary: memory.latest, entries: memory.entries });
+        this.maybeUpdateIncrementalMemory(session, objective, result.content, 'local', toolSummaryStart, verificationStart);
         session.usage.completed = true;
         await this.deps.sessions.save(session);
         this.emit({ type: 'run-finished', sessionId: session.id, result: result.content, provider: 'local' });
@@ -274,9 +273,7 @@ export class AgentEngine {
       }
       if (finalResult.content.trim()) {
         session.messages.push(message('assistant', finalResult.content, { metadata: { provider: 'local' } }));
-        const memory = this.updateIncrementalMemory(session, objective, finalResult.content, 'local', toolSummaryStart, verificationStart);
-        session.messages.push(message('system', memory.latest, { metadata: { kind: 'memory-update' } }));
-        this.emit({ type: 'memory-updated', summary: memory.latest, entries: memory.entries });
+        this.maybeUpdateIncrementalMemory(session, objective, finalResult.content, 'local', toolSummaryStart, verificationStart);
         session.usage.completed = true; await this.deps.sessions.save(session);
         this.emit({ type: 'run-finished', sessionId: session.id, result: finalResult.content, provider: 'local' });
         return { session, result: finalResult.content };
@@ -326,6 +323,13 @@ export class AgentEngine {
     return { latest: render(entry), entries: entries.length };
   }
 
+  private maybeUpdateIncrementalMemory(session: Session, objective: string, outcome: string, provider: ProviderKind, toolStart: number, verificationStart: number): void {
+    if (this.deps.config.context.strategy !== 'incremental') return;
+    const memory = this.updateIncrementalMemory(session, objective, outcome, provider, toolStart, verificationStart);
+    session.messages.push(message('system', memory.latest, { metadata: { kind: 'memory-update' } }));
+    this.emit({ type: 'memory-updated', summary: memory.latest, entries: memory.entries });
+  }
+
   private async approveCloud(objective: string): Promise<boolean> {
     if (!this.deps.config.routing.requireApprovalBeforeCloud && this.deps.config.permissions.cloud === 'allow') return true;
     if (this.deps.config.permissions.cloud === 'deny') return false;
@@ -339,19 +343,36 @@ export class AgentEngine {
     const cursor = Math.min(session.taskState.summaryCursor ?? 0, session.messages.length);
     const unsummarized = session.messages.slice(cursor);
     const pendingCharacters = unsummarized.reduce((total, item) => total + item.content.length + (item.reasoningContent?.length ?? 0) + JSON.stringify(item.toolCalls ?? []).length, 0);
-    if (unsummarized.length <= 8 || pendingCharacters < maximum * 0.65) return;
+    const openCodeStyle = this.deps.config.context.strategy === 'opencode';
+    const threshold = openCodeStyle ? 1 - this.deps.config.context.compactionBufferPercent / 100 : 0.65;
+    const summaryCharacters = session.taskState.contextSummary?.length ?? 0;
+    if (unsummarized.length <= 8 || pendingCharacters + summaryCharacters < maximum * threshold) return;
 
     let latestUser = -1;
     for (let index = session.messages.length - 1; index >= cursor; index--) {
       if (session.messages[index]?.role === 'user') { latestUser = index; break; }
     }
-    const proposedBoundary = Math.min(session.messages.length - 8, latestUser >= cursor ? latestUser : session.messages.length);
+    let proposedBoundary: number;
+    if (openCodeStyle) {
+      // Keep the configured tail when it fits; tiny test/model windows must still leave room for a useful checkpoint.
+      const keepCharacters = Math.min(this.deps.config.context.keepRecentTokens * 3, Math.floor(maximum * 0.35));
+      let kept = 0;
+      proposedBoundary = session.messages.length;
+      for (let index = session.messages.length - 1; index >= cursor; index--) {
+        const item = session.messages[index]; if (!item) continue;
+        kept += item.content.length + (item.reasoningContent?.length ?? 0) + JSON.stringify(item.toolCalls ?? []).length;
+        proposedBoundary = index;
+        if (kept >= keepCharacters && item.role === 'user') break;
+      }
+    } else {
+      proposedBoundary = Math.min(session.messages.length - 8, latestUser >= cursor ? latestUser : session.messages.length);
+    }
     let latestBoundary = proposedBoundary;
     while (latestBoundary > cursor && session.messages[latestBoundary]?.role !== 'user') latestBoundary--;
     latestBoundary = Math.max(cursor, latestBoundary);
     const chunk: Message[] = [];
     let chunkCharacters = 0;
-    const chunkLimit = Math.max(4_000, Math.floor(maximum * 0.45));
+    const chunkLimit = openCodeStyle ? Number.POSITIVE_INFINITY : Math.max(4_000, Math.floor(maximum * 0.45));
     for (let index = cursor; index < latestBoundary; index++) {
       const item = session.messages[index]; if (!item) continue;
       const size = item.content.length + (item.reasoningContent?.length ?? 0) + JSON.stringify(item.toolCalls ?? []).length;

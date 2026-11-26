@@ -67,7 +67,16 @@
     "cloud": "ask"
   },
   "context": {
+    "strategy": "opencode",
+    "compactionBufferPercent": 15,
+    "keepRecentTokens": 15000,
     "maxToolOutputCharacters": 20000
+  },
+  "orchestration": {
+    "enabled": true,
+    "autoDetectLocalSlots": true,
+    "maxLocalAgents": 3,
+    "maxSubagents": 2
   },
   "logging": {
     "level": "warn",

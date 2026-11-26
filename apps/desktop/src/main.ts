@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { configSchema, loadConfig, type LiminalConfig } from '@liminal/config';
-import { AgentEngine, createDefaultTools, RememberingApprovalHandler, SessionStore, ToolRegistry } from '@liminal/core';
+import { AgentEngine, createDefaultTools, MultiAgentOrchestrator, RememberingApprovalHandler, SessionStore, ToolRegistry } from '@liminal/core';
 import { CodexCliProvider, LocalOpenAIProvider, type LocalContextInspection } from '@liminal/providers';
-import type { AgentEvent, ApprovalHandler, ApprovalRequest, ExecutionPhase, ModelMode, QueuedRun, Session } from '@liminal/shared';
+import type { AgentEvent, ApprovalHandler, ApprovalRequest, ExecutionPhase, ModelMode, OrchestrationPlan, QueuedRun, Session } from '@liminal/shared';
 import type { DesktopEvent, DesktopSnapshot } from './contracts.js';
 import { groupExecutionPhases, needsModelPlan, parseExecutionPlan } from './planning.js';
 
@@ -26,6 +26,8 @@ let knownWorkspaces: string[] = [];
 let localInspection: LocalContextInspection = { ok: false, detail: 'Not checked yet' };
 const pendingApprovals = new Map<string, (approved: boolean) => void>();
 const pendingRunPlans = new Map<string, (phases?: ExecutionPhase[]) => void>();
+const pendingOrchestrationPlans = new Map<string, { plan: OrchestrationPlan; resolve: (plan?: OrchestrationPlan) => void }>();
+const pendingSubagentRetries = new Map<string, (retry: boolean) => void>();
 
 app.setAppUserModelId('dev.liminal.desktop');
 
@@ -89,6 +91,10 @@ const denyPendingApprovals = (): void => {
 const cancelPendingRunPlans = (): void => {
   for (const resolve of pendingRunPlans.values()) resolve(undefined);
   pendingRunPlans.clear();
+  for (const pending of pendingOrchestrationPlans.values()) pending.resolve(undefined);
+  pendingOrchestrationPlans.clear();
+  for (const resolve of pendingSubagentRetries.values()) resolve(false);
+  pendingSubagentRetries.clear();
 };
 
 const stopActiveRun = async (drainQueue = false): Promise<void> => {
@@ -140,6 +146,17 @@ const confirmExecutionPlan = (plan: { phases: ExecutionPhase[]; reason: string }
     const finish = (phases?: ExecutionPhase[]) => { signal.removeEventListener('abort', cancel); pendingRunPlans.delete(id); resolve(phases); };
     const cancel = () => finish(undefined);
     pendingRunPlans.set(id, finish);
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+};
+
+const confirmOrchestrationPlan = (plan: OrchestrationPlan, signal: AbortSignal): Promise<OrchestrationPlan | undefined> => {
+  const id = randomUUID();
+  send({ type: 'orchestration-plan', id, plan, reason: 'Qwen inspected the project and divided independent work by component, dependency, contract, and file ownership.' });
+  return new Promise((resolve) => {
+    const finish = (accepted?: OrchestrationPlan) => { signal.removeEventListener('abort', cancel); pendingOrchestrationPlans.delete(id); resolve(accepted); };
+    const cancel = () => finish(undefined);
+    pendingOrchestrationPlans.set(id, { plan, resolve: finish });
     signal.addEventListener('abort', cancel, { once: true });
   });
 };
@@ -273,6 +290,7 @@ ipcMain.handle('liminal:message-delete', async (_event, value: unknown) => {
 ipcMain.handle('liminal:mode-set', (_event, mode: unknown) => {
   if (mode !== 'auto' && mode !== 'local' && mode !== 'cloud') throw new Error('Invalid model mode');
   engine.setMode(mode as ModelMode);
+  config.model.mode = mode as ModelMode;
   return engine.getMode();
 });
 const launchRun = (run: QueuedRun, fromQueue = false): void => {
@@ -282,7 +300,36 @@ const launchRun = (run: QueuedRun, fromQueue = false): void => {
   if (fromQueue) send({ type: 'queued-run-started', run });
   activeRunTask = (async () => {
     let phases: ExecutionPhase[] | undefined;
-    if (engine.getMode() === 'auto' && needsModelPlan(run.objective, run.task)) {
+    let preparedPlan: OrchestrationPlan | undefined;
+    let preparedOrchestrator: MultiAgentOrchestrator | undefined;
+    const complex = needsModelPlan(run.objective, run.task);
+    const createOrchestrator = () => {
+      const cloud = new CodexCliProvider({ executable: config.model.cloud.executable, timeoutMs: config.model.cloud.timeoutMs, ...(config.model.cloud.model ? { model: config.model.cloud.model } : {}) });
+      const planner = new LocalOpenAIProvider({ ...config.model.local, enableThinking: true, timeoutMs: config.model.local.requestTimeoutMs });
+      return new MultiAgentOrchestrator({
+        config, local: localProvider(), planner, cloud, approvals, parentSessions: sessions,
+        ...(localInspection.parallelSlots ? { detectedLocalSlots: localInspection.parallelSlots } : {}),
+        retryFailedTask: (task, report) => {
+          const id = randomUUID();
+          send({ type: 'subagent-retry', id, taskId: task.id, title: task.title, error: report.summary });
+          return new Promise((resolve) => pendingSubagentRetries.set(id, resolve));
+        },
+        onEvent: (event) => { if (generation === runtimeGeneration) send({ type: 'orchestration', event }); },
+      });
+    };
+    if (engine.getMode() === 'auto' && complex && config.orchestration.enabled) {
+      preparedOrchestrator = createOrchestrator();
+      try { preparedPlan = await preparedOrchestrator.prepare(run.objective, workspace, activeRun!.signal); }
+      catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') throw error;
+        throw new Error(`Qwen could not prepare the subagent plan. ${error instanceof Error ? error.message : String(error)}`);
+      }
+      preparedPlan = await confirmOrchestrationPlan(preparedPlan, activeRun!.signal);
+      if (!preparedPlan) {
+        if (activeSession && !activeSession.messages.length && !(activeSession.queuedRuns?.length)) { await sessions.delete(activeSession.id).catch(() => undefined); activeSession = undefined; }
+        send({ type: 'run-plan-cancelled' }); return;
+      }
+    } else if (engine.getMode() === 'auto' && complex) {
       let proposed: { phases: ExecutionPhase[]; reason: string };
       try { proposed = await proposeExecutionPlan(run.objective, activeRun!.signal); }
       catch (error) {
@@ -294,6 +341,18 @@ const launchRun = (run: QueuedRun, fromQueue = false): void => {
         if (activeSession && !activeSession.messages.length && !(activeSession.queuedRuns?.length)) { await sessions.delete(activeSession.id).catch(() => undefined); activeSession = undefined; }
         send({ type: 'run-plan-cancelled' }); return;
       }
+    }
+    if (preparedPlan && preparedOrchestrator) {
+      const result = await preparedOrchestrator.execute(preparedPlan, workspace, activeSession!, activeRun!.signal);
+      activeSession = result.session;
+      return;
+    }
+    const useSubagents = config.orchestration.enabled && engine.getMode() === 'local' && complex;
+    if (useSubagents) {
+      const orchestrator = createOrchestrator();
+      const result = await orchestrator.run(run.objective, workspace, activeSession!, activeRun!.signal);
+      activeSession = result.session;
+      return;
     }
     if (!phases) {
       const result = await engine.run(run.objective, { session: activeSession!, workspace, signal: activeRun!.signal, ...(run.task ? { task: run.task } : {}) });
@@ -378,6 +437,33 @@ ipcMain.handle('liminal:run-plan-resolve', (_event, value: unknown) => {
   if (phases.length < 2 || phases.length > 4) throw new Error('Execution plan must contain 2 to 4 phases');
   if (phases.some((phase) => phase.provider === 'cloud')) approvals.grant('cloud');
   resolve(phases);
+});
+ipcMain.handle('liminal:orchestration-plan-resolve', (_event, value: unknown) => {
+  const parsed = value as { id?: unknown; providers?: unknown };
+  if (typeof parsed?.id !== 'string') throw new Error('Invalid orchestration plan decision');
+  const pending = pendingOrchestrationPlans.get(parsed.id);
+  if (!pending) return;
+  if (parsed.providers === undefined) { pending.resolve(undefined); return; }
+  if (!Array.isArray(parsed.providers) || parsed.providers.length !== pending.plan.tasks.length) throw new Error('Invalid orchestration provider assignments');
+  const assignments = new Map<string, 'local' | 'cloud'>();
+  for (const raw of parsed.providers) {
+    const item = raw as { id?: unknown; provider?: unknown };
+    if (typeof item.id !== 'string' || (item.provider !== 'local' && item.provider !== 'cloud')) throw new Error('Invalid orchestration provider assignment');
+    if (!pending.plan.tasks.some((task) => task.id === item.id)) throw new Error(`Unknown orchestration task: ${item.id}`);
+    if (item.provider === 'cloud' && (!config.model.cloud.enabled || config.permissions.cloud === 'deny')) throw new Error('Codex is disabled or denied in settings');
+    assignments.set(item.id, item.provider);
+  }
+  if (assignments.size !== pending.plan.tasks.length) throw new Error('Each orchestration task requires one provider assignment');
+  const accepted: OrchestrationPlan = { ...pending.plan, tasks: pending.plan.tasks.map((task) => ({ ...task, provider: assignments.get(task.id)! })) };
+  if (accepted.tasks.some((task) => task.provider === 'cloud')) approvals.grant('cloud');
+  pending.resolve(accepted);
+});
+ipcMain.handle('liminal:subagent-retry-resolve', (_event, value: unknown) => {
+  const parsed = value as { id?: unknown; retry?: unknown };
+  if (typeof parsed?.id !== 'string' || typeof parsed.retry !== 'boolean') throw new Error('Invalid subagent retry decision');
+  const resolve = pendingSubagentRetries.get(parsed.id);
+  if (!resolve) return;
+  pendingSubagentRetries.delete(parsed.id); resolve(parsed.retry);
 });
 ipcMain.handle('liminal:permissions-clear', async () => { approvals.clear(); return snapshot(); });
 ipcMain.handle('liminal:local-test', async (_event, value: unknown) => {

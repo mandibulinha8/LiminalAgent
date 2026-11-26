@@ -63,8 +63,17 @@ export const configSchema = z.object({
     cloud: permissionSchema.default('ask'),
   }),
   context: z.object({
+    strategy: z.enum(['opencode', 'incremental']).default('opencode'),
+    compactionBufferPercent: z.number().min(5).max(40).default(15),
+    keepRecentTokens: z.number().int().min(2_000).default(15_000),
     maxToolOutputCharacters: z.number().int().positive().default(20_000),
   }),
+  orchestration: z.object({
+    enabled: z.boolean().default(true),
+    autoDetectLocalSlots: z.boolean().default(true),
+    maxLocalAgents: z.number().int().min(1).max(3).default(3),
+    maxSubagents: z.number().int().min(1).max(2).default(2),
+  }).default({ enabled: true, autoDetectLocalSlots: true, maxLocalAgents: 3, maxSubagents: 2 }),
   sessions: z.object({ directory: z.string().default('.liminal/sessions') }),
   logging: z.object({
     level: z.enum(['silent', 'fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('warn'),
@@ -83,6 +92,7 @@ export const defaultConfig = (): LiminalConfig => configSchema.parse({
   routing: {},
   permissions: {},
   context: {},
+  orchestration: {},
   sessions: {},
   logging: {},
 });

@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { z } from 'zod';
 import type { ApprovalHandler, PermissionKind, PermissionLevel, ToolContext, ToolResult, ToolSpec } from '@liminal/shared';
 
-const pathInput = z.object({ path: z.string().min(1) });
+const pathInput = z.object({ path: z.string().min(1).describe('Path relative to the active workspace. Do not construct or pass absolute temporary paths.') });
 const MAX_DEFAULT = 20_000;
 
 function truncate(value: string, limit = MAX_DEFAULT): { output: string; truncated: boolean } {
@@ -16,7 +16,7 @@ function truncate(value: string, limit = MAX_DEFAULT): { output: string; truncat
 function lexicalWorkspacePath(workspace: string, input: string): string {
   const root = path.resolve(workspace);
   const target = path.resolve(root, input);
-  if (target !== root && !target.startsWith(`${root}${path.sep}`)) throw new Error(`Path escapes workspace: ${input}`);
+  if (target !== root && !target.startsWith(`${root}${path.sep}`)) throw new Error(`Path escapes workspace: ${input}. Retry with a workspace-relative path such as "tests/smoke.mjs"; never reconstruct Liminal's temporary directory.`);
   return target;
 }
 
@@ -76,7 +76,7 @@ export function createDefaultTools(maxOutput = MAX_DEFAULT): ToolSpec[] {
     wrap({ name: 'read', description: 'Read a UTF-8 text file inside the workspace. Use maxCharacters for large files and read only what is needed.', inputSchema: schema(pathInput.extend({ maxCharacters: z.number().int().positive().optional() })) }, 'read', 10_000, async (input, context) => {
       try { const data = pathInput.extend({ maxCharacters: z.number().int().positive().optional() }).parse(input); return success(await readFile(await safePath(context.workspace, data.path), 'utf8'), data.maxCharacters ?? maxOutput); } catch (error) { return failure(error, error instanceof z.ZodError ? 'validation' : 'execution'); }
     }),
-    wrap({ name: 'write', description: 'Write a complete UTF-8 file inside the workspace, creating parent directories. Prefer edit when changing a small part of an existing file.', inputSchema: schema(pathInput.extend({ content: z.string() })) }, 'write', 10_000, async (input, context) => {
+    wrap({ name: 'write', description: 'Write a complete UTF-8 file inside the workspace, creating parent directories. The path must be workspace-relative, never an absolute temporary path. Prefer edit when changing a small part of an existing file.', inputSchema: schema(pathInput.extend({ content: z.string() })) }, 'write', 10_000, async (input, context) => {
       try { const data = pathInput.extend({ content: z.string() }).parse(input); const target = await safePath(context.workspace, data.path, true); await mkdir(path.dirname(target), { recursive: true }); await writeFile(target, data.content, 'utf8'); return success(`Wrote ${Buffer.byteLength(data.content)} bytes to ${data.path}`); } catch (error) { return failure(error, error instanceof z.ZodError ? 'validation' : 'execution'); }
     }),
     wrap({ name: 'edit', description: 'Replace an exact text occurrence in a UTF-8 workspace file. The old text must uniquely identify the intended location unless replaceAll is true.', inputSchema: schema(pathInput.extend({ oldText: z.string().min(1), newText: z.string(), replaceAll: z.boolean().default(false) })) }, 'write', 10_000, async (input, context) => {

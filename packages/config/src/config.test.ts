@@ -14,6 +14,8 @@ describe('configuration', () => {
     expect(config.routing.requireApprovalBeforeCloud).toBe(true);
     expect(config.routing.escalateOnProviderFailure).toBe(false);
     expect(config.routing.taskRouting.defaultProvider).toBe('local');
+    expect(config.context).toMatchObject({ strategy: 'opencode', compactionBufferPercent: 15, keepRecentTokens: 15_000 });
+    expect(config.orchestration).toMatchObject({ enabled: true, autoDetectLocalSlots: true, maxLocalAgents: 3, maxSubagents: 2 });
   });
 
   it('rejects invalid retry limits', () => {

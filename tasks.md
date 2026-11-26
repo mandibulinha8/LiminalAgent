@@ -76,8 +76,19 @@ The shipped full-screen TUI, production packaging, and first Electron desktop sl
   - Acceptance: restart/resume round-trip preserves messages, routing/tool summaries, task state, and usage without secrets.
 - [x] Implement deterministic context selection and compaction.
   - Acceptance: original objective, durable facts, unresolved errors, and verified outcomes survive a configured small context budget.
+- [x] Add an optional OpenCode-style history strategy and make it the default for comparison.
+  - Acceptance: literal exchanges remain untouched until the configured 15% reserve is reached; compaction checkpoints only the older prefix, keeps a 15,000-token recent tail, preserves full persisted history, and does not enable tool-output pruning. The former per-task incremental-memory strategy remains selectable in Desktop and configuration.
 - [x] Bound tool observations and provider handoff context.
   - Acceptance: oversized files/commands are truncated with explicit metadata and do not overflow the prompt budget.
+
+## Phase 5b — Flat subagent orchestration
+
+- [x] Add Qwen-generated plans with dynamic tasks, responsibilities, dependency DAGs, non-overlapping file ownership, shared contracts, and acceptance criteria.
+- [x] Persist each plan as `.liminal/runs/<run-id>/tasks.md` without overwriting a project's existing root `tasks.md`.
+- [x] Run up to two independent workers concurrently with separate sessions and disposable workspace copies; reject and discard changes outside the worker's owned paths, including shell-created files.
+- [x] Merge dependency outputs before downstream work and keep the orchestrator model idle during worker execution.
+- [x] Detect llama.cpp parallel capacity from `/props.total_slots` or `/slots`, cap local agents at three, and expose validated Desktop settings.
+- [x] Preserve explicit Cloud approval for Codex workers, then run final orchestrator integration, testing, and correction.
 
 ## Phase 6 — Advanced terminal UI (post-MVP)
 

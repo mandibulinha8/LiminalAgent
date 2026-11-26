@@ -163,6 +163,23 @@ export interface ExecutionPhase {
   provider: ProviderKind;
 }
 
+export type SubagentTaskStatus = 'pending' | 'ready' | 'running' | 'blocked' | 'completed' | 'failed';
+export interface SharedWorkContract { id: string; description: string; ownerTaskId: string; consumers: string[]; acceptance: string[]; }
+export interface SubagentTask {
+  id: string; title: string; objective: string; provider: ProviderKind; dependencies: string[];
+  ownedPaths: string[]; contractIds: string[]; steps?: string[]; acceptance: string[]; status: SubagentTaskStatus;
+}
+export interface SubagentReport {
+  taskId: string; status: 'completed' | 'blocked' | 'failed' | 'change-request'; summary: string;
+  changedFiles: string[]; verification: string[]; blockers: string[];
+  requests: Array<{ targetTaskId?: string; contractId?: string; reason: string; proposedChange?: string }>;
+}
+export interface ParallelAgentState {
+  id: string; kind: 'orchestrator' | 'subagent'; provider: ProviderKind; model: string; taskId?: string;
+  taskLabel: string; status: SubagentTaskStatus | 'waiting'; progress?: string; usage: Usage;
+}
+export interface OrchestrationPlan { id: string; objective: string; contracts: SharedWorkContract[]; tasks: SubagentTask[]; }
+
 export interface Session {
   schemaVersion: 1;
   id: string;
@@ -201,6 +218,18 @@ export type AgentEvent =
   | { type: 'verification'; message: string; ok: boolean; skipped?: boolean }
   | { type: 'error'; message: string; recoverable: boolean }
   | { type: 'run-finished'; sessionId: string; result: string; provider: ProviderKind };
+
+export type OrchestrationEvent =
+  | { type: 'planner-started' }
+  | { type: 'planner-reasoning-delta'; delta: string }
+  | { type: 'planner-retrying'; reason: string; attempt: number }
+  | { type: 'planner-finished'; tasks: number }
+  | { type: 'planner-failed'; reason: string }
+  | { type: 'orchestration-planned'; runId: string; planPath: string; tasks: SubagentTask[]; contracts: SharedWorkContract[]; concurrency: number }
+  | { type: 'parallel-agent-updated'; runId: string; agent: ParallelAgentState }
+  | { type: 'parallel-agent-event'; runId: string; agentId: string; taskId: string; event: AgentEvent }
+  | { type: 'integration-started'; runId: string }
+  | { type: 'orchestration-finished'; runId: string; reports: SubagentReport[]; result: string };
 
 export const createId = (): string => crypto.randomUUID();
 export const nowIso = (): string => new Date().toISOString();

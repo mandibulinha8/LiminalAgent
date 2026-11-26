@@ -115,8 +115,8 @@ describe('AgentEngine', () => {
     const result = await engine.run('fix the issue', { workspace });
     expect(result.result).toBe('Continued locally');
     expect(local.requests[1]?.messages.at(-1)?.role).toBe('user');
-    expect(result.session.messages.map((item) => item.role)).toEqual(['user', 'assistant', 'system']);
-    expect(result.session.messages.at(-1)?.metadata?.['kind']).toBe('memory-update');
+    expect(result.session.messages.map((item) => item.role)).toEqual(['user', 'assistant']);
+    expect(result.session.messages.some((item) => item.metadata?.['kind'] === 'memory-update')).toBe(false);
   });
 
   it('presents an execution plan for complex tasks only', async () => {
@@ -163,6 +163,21 @@ describe('AgentEngine', () => {
     expect(events.find((event) => event.type === 'execution-plan')?.phases.map((phase: any) => phase.provider)).toEqual(['local', 'cloud', 'cloud']);
   });
 
+  it('keeps an explicitly assigned local design task on Qwen', async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-locked-local-design-'));
+    const config = defaultConfig(); config.model.mode = 'auto'; config.permissions.cloud = 'allow';
+    const approvalsSeen: string[] = [];
+    const approvals = { approve: async (request: any) => { approvalsSeen.push(request.tool); return true; } };
+    const local = new QueueProvider('local', [{ content: 'Implemented locally', toolCalls: [] }]);
+    const cloud = new QueueProvider('cloud', [{ content: 'Should not run', toolCalls: [] }]);
+    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const result = await engine.run('Design and implement the interface', { workspace, provider: 'local', task: 'orchestrated-subagent' });
+    expect(result.result).toBe('Implemented locally');
+    expect(local.requests).toHaveLength(1);
+    expect(cloud.requests).toHaveLength(0);
+    expect(approvalsSeen).not.toContain('cloud_handoff');
+  });
+
   it('pauses on exhausted Codex quota and continues the same run with Qwen when approved', async () => {
     const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-quota-fallback-'));
     const config = defaultConfig(); config.model.mode = 'cloud'; config.routing.requireApprovalBeforeCloud = false; config.permissions.cloud = 'allow';
@@ -189,7 +204,7 @@ describe('AgentEngine', () => {
 
   it('updates bounded incremental memory after a completed task', async () => {
     const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-memory-'));
-    const config = defaultConfig(); config.model.mode = 'local';
+    const config = defaultConfig(); config.model.mode = 'local'; config.context.strategy = 'incremental';
     const approvals = { approve: async () => true };
     const events: any[] = [];
     const engine = new AgentEngine({ config, local: new QueueProvider('local', [{ content: 'Implemented and verified', toolCalls: [] }]), cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
@@ -257,7 +272,7 @@ describe('AgentEngine', () => {
 
   it('uses Codex for compaction after Qwen fails when cloud mode was explicitly selected', async () => {
     const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-cloud-compaction-'));
-    const config = defaultConfig(); config.model.mode = 'cloud'; config.routing.requireApprovalBeforeCloud = false; config.permissions.cloud = 'allow'; config.model.local.contextSize = 3_000; config.model.local.maxTokens = 100;
+    const config = defaultConfig(); config.model.mode = 'cloud'; config.routing.requireApprovalBeforeCloud = false; config.permissions.cloud = 'allow'; config.model.local.contextSize = 3_000; config.model.local.maxTokens = 100; config.context.strategy = 'incremental';
     const approvals = { approve: async () => true };
     const sessions = new SessionStore(path.join(workspace, '.sessions'));
     const session = await sessions.create(workspace, 'cloud');

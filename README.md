@@ -2,7 +2,7 @@
 
 Liminal is a local-first terminal coding agent. It starts with a local model served by llama.cpp, gives that model safe workspace tools, and can make one explainable handoff to Codex when auto-routing signals show that local execution is not succeeding.
 
-It is one agent with one conversation and shared state. Local and cloud models are interchangeable execution backends—not separate planner, coder, or reviewer agents.
+Simple work remains one agent with one conversation and shared state. Complex work can opt into a flat orchestrator with dynamically defined subagents; local and cloud remain interchangeable execution backends rather than fixed planner/coder/reviewer roles.
 
 ## Current product
 
@@ -12,9 +12,10 @@ It is one agent with one conversation and shared state. Local and cloud models a
 - Supported non-interactive Codex CLI integration via `codex exec --json`
 - Read, write, targeted edit, directory, search, shell, and Git tools
 - Workspace path containment, bounded output, timeouts, cancellation, and approvals
-- Versioned local sessions, resume/list support, and incremental Qwen context compaction with explicit retry or approved Codex recovery
+- Versioned local sessions, resume/list support, and selectable OpenCode-style checkpoint or incremental context management with explicit retry or approved Codex recovery
 - Separate local/cloud request, duration, escalation, and reported-token accounting
 - Typed core events with no terminal dependency, ready for future UI adapters
+- Flat multi-agent orchestration for complex work, with dynamic planning, isolated workers, dependency scheduling, file ownership, and final integration
 - Opt-in portable ANSI TUI with a full-screen trace, keyboard navigation, protected approvals, highlighted diffs, and live context/usage rails
 
 The full-screen TUI remains opt-in. A desktop preview now ships as a separate Electron application, reusing the same engine and sessions without adding Electron to the CLI artifact.
@@ -83,6 +84,12 @@ Ctrl+C cancels an active run. `/clear` starts a new conversation while retaining
 Start a llama.cpp server with an instruction-tuned model whose chat template supports tool/function calling. Its default endpoint is expected at `http://localhost:8080/v1` and the default configured model name is `qwen-local`.
 
 Copy `liminal.config.example.json` to `liminal.config.json` and adjust the local model name, endpoint, context size, and generation settings. Liminal detects the active llama.cpp context from `/props` or `/v1/models` by default. It also reads `default_generation_settings.params.temperature` from `/props` and uses it instead of the `0.7` temperature fallback when `autoDetectTemperature` is enabled. Disable either automatic setting to use its manual value. Configuration is validated at startup. An alternative file can be supplied with `--config`.
+
+`context.strategy` defaults to `"opencode"`: Liminal sends the literal conversation until it reaches the configured context buffer, then replaces older exchanges with a model-written checkpoint while retaining `keepRecentTokens` of recent exchanges verbatim. `compactionBufferPercent` reserves 15% by default. Use `"incremental"` to restore the previous behavior, which writes bounded durable memory after every completed objective. Old session files remain compatible, and changing strategy does not delete their full persisted history. Tool-output pruning is not enabled implicitly.
+
+Complex tasks can use flat subagent orchestration when `orchestration.enabled` is true. Qwen produces a validated dependency graph with responsibilities, non-overlapping owned paths, shared contracts, and acceptance criteria, persisted at `.liminal/runs/<run-id>/tasks.md`. Up to two dynamically defined workers run in disposable isolated workspace copies. Worker shell commands never run in the canonical project; only changes matching the worker's ownership are merged. The orchestrator remains idle while workers run, then performs final integration and verification. Simple tasks keep the existing single-agent path.
+
+`orchestration.autoDetectLocalSlots` reads llama.cpp's `total_slots` from `/props`, falling back to `/slots`. `maxLocalAgents` is capped at 3 and includes the orchestrator; `maxSubagents` is capped at 2. Codex workers retain the existing explicit cloud approval policy.
 
 `enableThinking` defaults to `true` for stronger local-model performance. Liminal requests llama.cpp's `deepseek` reasoning response format, displays `reasoning_content` as a temporary `[thinking]` row in the full-screen TUI, and removes that row when the final answer starts. Reasoning is never persisted in the session or shown in the line-oriented transcript. Set it to `false` when lower latency matters more than deliberation.
 
@@ -174,11 +181,11 @@ pnpm desktop:package:win
 The command writes an assisted NSIS installer and a portable x64 executable to `release/desktop/`. These local builds are unsigned, so Windows SmartScreen may warn until release signing is configured.
 On first launch the packaged application opens in a no-project state; choose a folder from the PROJECT control in the sidebar. Later launches restore the most recent valid project, and temporary portable-extraction directories are never treated as projects.
 
-It includes native project-folder selection, searchable and removable conversations, deletion of individual user or assistant messages, streamed responses, strict local/cloud overrides, editable Qwen-proposed phase routing in Auto mode, manual task profiles, cancellation, expandable tool activity, workspace files, Git status/diff, provider usage, and inline permission decisions. Completed tasks update a bounded structured memory while preserving a literal recent window; each durable update appears as a persisted, collapsed “Estado actualizado” disclosure. All Qwen reasoning iterations in one run share a single collapsed “Pensó X…” disclosure; emergency context compaction is also recorded separately.
+It includes native project-folder selection, searchable and removable conversations, deletion of individual user or assistant messages, streamed responses, strict local/cloud overrides, editable Qwen-proposed phase routing in Auto mode, manual task profiles, cancellation, expandable tool activity, workspace files, Git status/diff, provider usage, and inline permission decisions. Parallel runs expose a flat three-column board for orchestrator and workers with models, tasks, status, progress, and reported token usage. Context can use the default OpenCode-style literal-history/checkpoint strategy or the previous incremental-memory strategy; only the latter adds a collapsed “Estado actualizado” disclosure after every task. All Qwen reasoning iterations in one run share a single collapsed “Pensó X…” disclosure; model-driven compaction is recorded separately.
 
 While a run is active, the desktop composer accepts up to three additional messages. They persist with the conversation, appear as removable `En cola` entries, and run sequentially against the state produced by prior work. A separate stop control cancels only the active run. Safe shell commands and workspace file edits are always allowed; destructive command detection remains enforced.
 
-Settings edits the selected project's `liminal.config.json` through a validated main-process command. It covers the local endpoint/model/generation parameters, Qwen health, ordered task routes and their providers, permissions, Codex availability and approval, and context limits. The renderer uses context isolation, sandboxing, a restrictive CSP, and a narrow preload bridge; it never receives direct Node or filesystem access.
+Settings edits the selected project's `liminal.config.json` through a validated main-process command. It covers the local endpoint/model/generation parameters, Qwen health, ordered task routes and their providers, permissions, Codex availability and approval, context strategy, and context limits. The renderer uses context isolation, sandboxing, a restrictive CSP, and a narrow preload bridge; it never receives direct Node or filesystem access.
 
 ## Development and verification
 

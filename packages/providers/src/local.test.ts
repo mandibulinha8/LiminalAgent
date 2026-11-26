@@ -6,15 +6,23 @@ import { LocalOpenAIProvider } from './local.js';
 
 describe('LocalOpenAIProvider', () => {
   it('detects the active llama.cpp context from props', async () => {
-    const fetch = async (input: string | URL | Request) => new Response(JSON.stringify({ default_generation_settings: { n_ctx: 140032, params: { temperature: 0.73 } } }), { status: String(input).endsWith('/props') ? 200 : 404 });
+    const fetch = async (input: string | URL | Request) => new Response(JSON.stringify({ total_slots: 3, default_generation_settings: { n_ctx: 140032, params: { temperature: 0.73 } } }), { status: String(input).endsWith('/props') ? 200 : 404 });
     const provider = new LocalOpenAIProvider({ baseUrl: 'http://test/v1', model: 'test', temperature: 0, maxTokens: 100, timeoutMs: 1000, fetch: fetch as typeof globalThis.fetch });
-    await expect(provider.inspectContext()).resolves.toMatchObject({ ok: true, contextSize: 140032, temperature: 0.73, source: 'props' });
+    await expect(provider.inspectContext()).resolves.toMatchObject({ ok: true, contextSize: 140032, temperature: 0.73, parallelSlots: 3, source: 'props' });
   });
 
   it('detects a server temperature even when props omits the context size', async () => {
     const fetch = async () => new Response(JSON.stringify({ default_generation_settings: { params: { temperature: 0 } } }), { status: 200 });
     const provider = new LocalOpenAIProvider({ baseUrl: 'http://test/v1', model: 'test', temperature: 0.2, maxTokens: 100, timeoutMs: 1000, fetch: fetch as typeof globalThis.fetch });
     await expect(provider.inspectContext()).resolves.toMatchObject({ ok: true, temperature: 0, source: 'props' });
+  });
+
+  it('falls back to the slots endpoint for llama.cpp concurrency', async () => {
+    const fetch = async (input: string | URL | Request) => String(input).endsWith('/props')
+      ? new Response(JSON.stringify({ default_generation_settings: { n_ctx: 100_000 } }), { status: 200 })
+      : new Response(JSON.stringify([{ id: 0 }, { id: 1 }, { id: 2 }]), { status: 200 });
+    const provider = new LocalOpenAIProvider({ baseUrl: 'http://test/v1', model: 'test', temperature: 0.7, maxTokens: 0, timeoutMs: 1000, fetch: fetch as typeof globalThis.fetch });
+    await expect(provider.inspectContext()).resolves.toMatchObject({ ok: true, contextSize: 100_000, parallelSlots: 3 });
   });
 
   it('falls back to model metadata when props does not report context', async () => {

@@ -34,6 +34,15 @@ describe('tools', () => {
     expect(result.errorKind).toBe('permission');
   });
 
+  it('returns actionable guidance when a tool path escapes the workspace', async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-path-guidance-'));
+    const registry = new ToolRegistry(createDefaultTools(), levels, { approve: async () => true });
+    const result = await registry.execute('write', { path: path.join(workspace, '..', 'outside.txt'), content: 'x' }, { workspace });
+    expect(result.ok).toBe(false);
+    expect(result.output).toContain('workspace-relative path');
+    expect(result.output).toContain('never reconstruct');
+  });
+
   it('does not emit repeated approval prompts for a remembered category', async () => {
     const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-remember-'));
     const approvals = new RememberingApprovalHandler({ approve: async () => true });

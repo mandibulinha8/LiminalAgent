@@ -250,6 +250,14 @@
               <div id="task-routes" class="task-routes"></div>
             </fieldset>
             <fieldset>
+              <legend>Orchestration</legend>
+              <label class="check"><input id="setting-subagents-enabled" type="checkbox" /> Use subagents for complex tasks</label>
+              <label class="check"><input id="setting-slots-auto" type="checkbox" /> Auto-detect llama.cpp slots</label>
+              <label>Maximum local agents<input id="setting-max-local-agents" type="number" min="1" max="3" /></label>
+              <p id="orchestration-detection" class="form-help"></p>
+              <p class="form-help">The limit includes the orchestrator. It plans first, then waits while at most two isolated workers run.</p>
+            </fieldset>
+            <fieldset>
               <legend>Permissions</legend>
               <p class="form-help permission-note">
                 File edits and safe commands are always allowed inside the selected project.
@@ -273,6 +281,13 @@
             </fieldset>
             <fieldset>
               <legend>Context</legend>
+              <label
+                >History strategy<select id="setting-context-strategy">
+                  <option value="opencode">OpenCode-style</option>
+                  <option value="incremental">Incremental memory</option>
+                </select></label
+              >
+              <p id="context-strategy-help" class="form-help"></p>
               <label class="check"
                 ><input id="setting-context-auto" type="checkbox" /> Auto-detect llama.cpp
                 context</label

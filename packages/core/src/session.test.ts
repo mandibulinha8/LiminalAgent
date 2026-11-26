@@ -1,4 +1,4 @@
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -6,6 +6,19 @@ import { SessionStore } from './session.js';
 import { buildContext } from './context.js';
 
 describe('sessions and context', () => {
+  it('serializes concurrent saves and leaves no temporary files behind', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'liminal-session-concurrent-'));
+    const store = new SessionStore(directory);
+    const session = await store.create(directory, 'auto', 'Concurrent save');
+    await Promise.all(Array.from({ length: 12 }, (_, index) => {
+      session.taskState.facts.push(`fact-${index}`);
+      return store.save(session);
+    }));
+    const loaded = await store.load(session.id);
+    expect(loaded.taskState.facts).toContain('fact-11');
+    expect((await readdir(directory)).filter((entry) => entry.endsWith('.tmp'))).toEqual([]);
+  });
+
   it('persists sessions and preserves durable state under compaction', async () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'liminal-sessions-'));
     const store = new SessionStore(directory);
@@ -32,6 +45,23 @@ describe('sessions and context', () => {
     expect(context.some((item) => item.content.includes('Earlier decisions'))).toBe(true);
     expect(context.some((item) => item.id === '6')).toBe(false);
     expect(context.some((item) => item.id === '7')).toBe(true);
+  });
+
+  it('keeps exactly one leading system message for strict llama.cpp templates', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'liminal-system-prefix-'));
+    const store = new SessionStore(directory);
+    const session = await store.create(directory, 'auto');
+    session.taskState.contextSummary = 'Durable checkpoint';
+    session.messages.push(
+      { id: 'user', role: 'user', content: 'Build the feature', createdAt: new Date().toISOString() },
+      { id: 'phase', role: 'system', content: 'Current execution block: inspect', createdAt: new Date().toISOString(), metadata: { kind: 'execution-phase' } },
+    );
+    const context = buildContext(session, 10_000);
+    expect(context.filter((item) => item.role === 'system')).toHaveLength(1);
+    expect(context[0]?.role).toBe('system');
+    expect(context[0]?.content).toContain('Durable checkpoint');
+    expect(context[0]?.content).toContain('Current execution block: inspect');
+    expect(context.some((item, index) => index > 0 && item.role === 'system')).toBe(false);
   });
 
   it('repairs empty and consecutive assistant messages before sending context', async () => {

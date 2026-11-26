@@ -59,6 +59,11 @@ export interface SharedContext {
 export const buildSharedContext = (session: Session, maxCharacters: number, effort: ReasoningEffort = 'balanced'): SharedContext => {
   const summary = session.taskState.contextSummary ?? '';
   const summaryCursor = Math.min(session.taskState.summaryCursor ?? 0, session.messages.length);
+  const eligibleMessages = session.messages.slice(summaryCursor).filter((item) => item.metadata?.['kind'] !== 'memory-update');
+  const activeInstructions = eligibleMessages
+    .filter((item) => item.role === 'system' && ['conceptual-design', 'execution-phase'].includes(String(item.metadata?.['kind'] ?? '')))
+    .map((item) => item.content.trim())
+    .filter(Boolean);
   const durable = [
     session.taskState.objective ? `Current objective: ${session.taskState.objective}` : '',
     summary ? `Conversation summary:\n${summary}` : '',
@@ -67,12 +72,14 @@ export const buildSharedContext = (session: Session, maxCharacters: number, effo
     session.taskState.verifiedOutcomes.length ? `Verified outcomes:\n${session.taskState.verifiedOutcomes.join('\n')}` : '',
   ].filter(Boolean).join('\n\n');
   const workspacePrompt = `Active workspace: ${session.workspace}\nThe user's references to "this project", "the repository", or similar wording refer to this active workspace. Inspect its files with tools before describing its purpose or architecture. Never substitute Liminal's own architecture unless Liminal is the active workspace.`;
-  const prefix: Message[] = [{ id: 'system', role: 'system', content: `${systemPrompt}\n\n${reasoningGuidance[effort]}\n\n${workspacePrompt}`, createdAt: session.createdAt }];
-  if (durable) prefix.push({ id: 'durable-state', role: 'system', content: durable, createdAt: session.updatedAt });
+  const systemSections = [systemPrompt, reasoningGuidance[effort], workspacePrompt, durable, ...activeInstructions].filter(Boolean);
+  // Some llama.cpp Jinja templates reject any system role except the first message.
+  // Keep all durable and active instructions in that single leading message.
+  const prefix: Message[] = [{ id: 'system', role: 'system', content: systemSections.join('\n\n'), createdAt: session.createdAt }];
   const budget = Math.max(1_000, maxCharacters - chars(prefix));
   const recentUnits: Message[][] = [];
   let used = 0;
-  const eligible = session.messages.slice(summaryCursor).filter((item) => item.metadata?.['kind'] !== 'memory-update');
+  const eligible = eligibleMessages.filter((item) => item.role !== 'system');
   const units = conversationUnits(eligible);
   for (let index = units.length - 1; index >= 0; index--) {
     const unit = units[index]; if (!unit) continue;

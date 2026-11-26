@@ -1,4 +1,4 @@
-import type { AgentEvent, ExecutionPhase, Message, ModelMode, ProviderKind, ToolResult, UsageLedger } from '@liminal/shared';
+import type { AgentEvent, ExecutionPhase, Message, ModelMode, OrchestrationEvent, ParallelAgentState, ProviderKind, ToolResult, UsageLedger } from '@liminal/shared';
 import type { LiminalConfig } from '@liminal/config';
 import type { DesktopSnapshot, SessionSummary, WorkspaceInspection } from './contracts.js';
 
@@ -34,6 +34,123 @@ let activeActivityProvider: ProviderKind | undefined;
 let runStartActivity: HTMLDetailsElement | undefined;
 let queuedRuns: NonNullable<DesktopSnapshot['activeSession']>['queuedRuns'] = [];
 let pendingOptimisticMessage: HTMLElement | undefined;
+const parallelAgents = new Map<string, ParallelAgentState>();
+type AgentTraceEntry = { kind: 'reasoning' | 'message' | 'progress' | 'tool'; title: string; detail: string; status?: 'running' | 'ok' | 'error' };
+const parallelAgentTraces = new Map<string, AgentTraceEntry[]>();
+const pendingAgentRetries = new Map<string, { id: string; error: string }>();
+let agentBoard: HTMLDetailsElement | undefined;
+let plannerBlock: HTMLDetailsElement | undefined;
+let plannerReasoning = '';
+
+const ensurePlannerBlock = () => {
+  if (plannerBlock?.isConnected) return plannerBlock;
+  plannerBlock = document.createElement('details'); plannerBlock.className = 'planner-block'; plannerBlock.open = true;
+  plannerBlock.innerHTML = '<summary><span class="mini-spinner" aria-hidden="true"></span><strong>Qwen está desgranando la tarea…</strong></summary><p>Analizando componentes, contratos, dependencias y propiedad de archivos.</p><pre hidden></pre>';
+  messages.append(plannerBlock); scrollEnd(); return plannerBlock;
+};
+
+const ensureAgentBoard = () => {
+  if (agentBoard?.isConnected) return agentBoard;
+  agentBoard = document.createElement('details');
+  agentBoard.id = 'agent-board'; agentBoard.className = 'agent-board'; agentBoard.open = true;
+  agentBoard.innerHTML = '<summary><span><strong>Trabajo de subagentes</strong><small>Actividad en paralelo</small></span><span id="agent-board-summary"></span></summary><div id="agent-columns" class="agent-columns"></div>';
+  if (assistant?.parentElement === messages) messages.insertBefore(agentBoard, assistant); else messages.append(agentBoard);
+  return agentBoard;
+};
+
+const pushAgentTrace = (agentId: string, entry: AgentTraceEntry, append = false) => {
+  const trace = parallelAgentTraces.get(agentId) ?? [];
+  const last = trace.at(-1);
+  if (append && last?.kind === entry.kind && last.title === entry.title) last.detail += entry.detail;
+  else trace.push(entry);
+  if (trace.length > 120) trace.splice(0, trace.length - 120);
+  parallelAgentTraces.set(agentId, trace);
+};
+
+const renderAgentBoard = () => {
+  const agents = [...parallelAgents.values()].sort((left, right) => left.kind === right.kind ? left.id.localeCompare(right.id) : left.kind === 'orchestrator' ? -1 : 1);
+  if (!agents.length) { agentBoard?.remove(); agentBoard = undefined; return; }
+  const board = ensureAgentBoard();
+  const traceScroll = new Map<string, { top: number; follow: boolean }>();
+  board.querySelectorAll<HTMLElement>('.agent-column').forEach((column) => {
+    const trace = column.querySelector<HTMLElement>('.agent-trace'); const id = column.dataset.agent;
+    if (trace && id) traceScroll.set(id, { top: trace.scrollTop, follow: trace.scrollHeight - trace.scrollTop - trace.clientHeight < 24 });
+  });
+  const active = agents.filter((agent) => agent.status === 'running' || agent.status === 'ready').length;
+  board.querySelector<HTMLElement>('#agent-board-summary')!.textContent = `${active} activos · ${agents.length} agentes`;
+  board.querySelector<HTMLElement>('#agent-columns')!.innerHTML = agents.map((agent) => {
+    const tokenSum = (agent.usage.inputTokens ?? 0) + (agent.usage.outputTokens ?? 0);
+    const tokens = agent.usage.totalTokens ?? (tokenSum || undefined);
+    const trace = parallelAgentTraces.get(agent.id) ?? [];
+    const activity = trace.length ? trace.map((entry) => `<div class="agent-trace-entry ${entry.kind}" data-status="${entry.status ?? ''}"><span class="trace-dot"></span><div><strong>${escapeHtml(entry.title)}</strong>${entry.detail ? entry.kind === 'tool' ? `<details><summary>Ver detalles</summary><pre>${escapeHtml(entry.detail)}</pre></details>` : `<p>${renderMarkdown(entry.detail)}</p>` : ''}</div></div>`).join('') : '<p class="agent-trace-empty">La actividad aparecerá aquí cuando empiece.</p>';
+    const retry = agent.taskId ? pendingAgentRetries.get(agent.taskId) : undefined;
+    const retryActions = retry ? `<div class="agent-retry"><p>${escapeHtml(retry.error)}</p><div><button type="button" data-subagent-retry="${escapeHtml(retry.id)}">Reintentar agente</button><button type="button" data-subagent-stop="${escapeHtml(retry.id)}">Detener ejecución</button></div></div>` : '';
+    return `<article class="agent-column" data-agent="${escapeHtml(agent.id)}" data-status="${agent.status}"><header><strong>${escapeHtml(agent.kind === 'orchestrator' ? 'Orquestador' : agent.id.replace(/^agent-/, ''))}</strong><span class="agent-model ${agent.provider}">${agent.provider === 'local' ? 'Local · Qwen' : 'Cloud · Codex'}</span></header><p class="agent-task">${escapeHtml(agent.taskLabel)}</p><p class="agent-progress">${escapeHtml(agent.progress ?? 'En espera')}</p><div class="agent-trace" aria-label="Actividad de ${escapeHtml(agent.taskLabel)}">${activity}</div>${retryActions}<div class="agent-metrics"><span class="agent-status">${escapeHtml(agent.status)}</span><span>${tokens?.toLocaleString() ?? 'No reportados'} tokens</span></div></article>`;
+  }).join('');
+  board.querySelectorAll<HTMLElement>('.agent-column').forEach((column) => {
+    const trace = column.querySelector<HTMLElement>('.agent-trace'); const state = column.dataset.agent ? traceScroll.get(column.dataset.agent) : undefined;
+    if (!trace || !state) return;
+    trace.scrollTop = state.follow ? trace.scrollHeight : Math.min(state.top, trace.scrollHeight - trace.clientHeight);
+  });
+};
+
+const handleOrchestrationEvent = (event: OrchestrationEvent) => {
+  if (event.type === 'planner-started') {
+    if (assistant?.classList.contains('assistant-pending')) { assistant.remove(); assistant = undefined; assistantText = ''; }
+    plannerReasoning = ''; plannerBlock?.remove(); plannerBlock = undefined; ensurePlannerBlock(); return;
+  }
+  if (event.type === 'planner-reasoning-delta') {
+    plannerReasoning += event.delta; const block = ensurePlannerBlock(); const pre = block.querySelector('pre')!;
+    pre.hidden = false; pre.textContent = plannerReasoning; pre.scrollTop = pre.scrollHeight; scrollEnd(); return;
+  }
+  if (event.type === 'planner-retrying') {
+    const block = ensurePlannerBlock(); block.querySelector('p')!.textContent = `El primer desglose no era válido (${event.reason}). Qwen está preparando el intento ${event.attempt}.`; return;
+  }
+  if (event.type === 'planner-finished') {
+    if (assistant?.classList.contains('assistant-pending')) { assistant.remove(); assistant = undefined; assistantText = ''; }
+    const block = ensurePlannerBlock(); block.open = false;
+    block.querySelector('summary')!.innerHTML = `<strong>Plan desgranado en ${event.tasks} ${event.tasks === 1 ? 'responsabilidad' : 'responsabilidades'}</strong>`;
+    block.querySelector('p')!.textContent = 'Puedes expandir este bloque para revisar cómo se preparó el plan.'; return;
+  }
+  if (event.type === 'planner-failed') {
+    if (assistant?.classList.contains('assistant-pending')) { assistant.remove(); assistant = undefined; assistantText = ''; }
+    const block = ensurePlannerBlock(); block.open = true;
+    block.querySelector('summary')!.innerHTML = '<strong>No se pudo preparar el plan</strong>';
+    block.querySelector('p')!.textContent = event.reason; return;
+  }
+  if (event.type === 'orchestration-planned') {
+    parallelAgents.clear(); parallelAgentTraces.clear(); pendingAgentRetries.clear(); agentBoard?.remove(); agentBoard = undefined;
+    addActivity('Parallel plan created', `${event.tasks.length} tasks · concurrency ${event.concurrency}\n${event.planPath}`, 'ok', 'local');
+    for (const task of event.tasks) parallelAgents.set(`agent-${task.id}`, { id: `agent-${task.id}`, kind: 'subagent', provider: task.provider, model: task.provider === 'local' ? currentConfig.model.local.model : currentConfig.model.cloud.model ?? 'Codex default', taskId: task.id, taskLabel: task.title, status: task.status, progress: task.dependencies.length ? `Waiting for ${task.dependencies.join(', ')}` : 'Queued', usage: {} });
+    renderAgentBoard(); return;
+  }
+  if (event.type === 'parallel-agent-updated') { parallelAgents.set(event.agent.id, event.agent); renderAgentBoard(); return; }
+  if (event.type === 'parallel-agent-event') {
+    const current = parallelAgents.get(event.agentId);
+    if (current) {
+      let progress = current.progress;
+      if (event.event.type === 'tool-started') progress = `Running ${event.event.name}`;
+      if (event.event.type === 'iteration-completed' && event.event.message.trim()) progress = event.event.message.trim().slice(0, 180);
+      if (event.event.type === 'provider-selected') progress = event.event.reason;
+      parallelAgents.set(event.agentId, { ...current, ...(progress ? { progress } : {}) }); renderAgentBoard();
+    }
+    if (event.event.type === 'reasoning-delta') pushAgentTrace(event.agentId, { kind: 'reasoning', title: 'Pensando', detail: event.event.delta }, true);
+    if (event.event.type === 'text-delta') pushAgentTrace(event.agentId, { kind: 'message', title: current?.provider === 'cloud' ? 'Codex' : 'Qwen', detail: event.event.delta }, true);
+    if (event.event.type === 'progress') pushAgentTrace(event.agentId, { kind: 'progress', title: 'Progreso', detail: event.event.message });
+    if (event.event.type === 'provider-selected') pushAgentTrace(event.agentId, { kind: 'progress', title: 'Modelo seleccionado', detail: event.event.reason });
+    if (event.event.type === 'tool-started') pushAgentTrace(event.agentId, { kind: 'tool', title: `Ejecutando ${event.event.name}`, detail: `Input\n${JSON.stringify(event.event.input, null, 2)}`, status: 'running' });
+    if (event.event.type === 'tool-finished') pushAgentTrace(event.agentId, { kind: 'tool', title: `${event.event.name} ${event.event.result.ok ? 'completado' : 'falló'}`, detail: `Input\n${JSON.stringify(event.event.input, null, 2)}\n\nOutput\n${event.event.result.output}`, status: event.event.result.ok ? 'ok' : 'error' });
+    if (event.event.type === 'iteration-completed' && event.event.message.trim()) pushAgentTrace(event.agentId, { kind: 'message', title: current?.provider === 'cloud' ? 'Codex' : 'Qwen', detail: event.event.message.trim() });
+    renderAgentBoard();
+    if (event.event.type === 'tool-finished') addActivity(`${event.agentId}: ${event.event.name} ${event.event.result.ok ? 'completed' : 'failed'}`, event.event.result.output, event.event.result.ok ? 'ok' : 'error', current?.provider);
+    return;
+  }
+  if (event.type === 'integration-started') { addActivity('Final integration started', 'The orchestrator is validating contracts and the combined result.', 'tool', 'local'); return; }
+  if (event.type === 'orchestration-finished') {
+    assistant ??= addMessage('assistant'); assistant.classList.remove('assistant-pending'); assistantText = event.result; assistant.innerHTML = renderMarkdown(event.result);
+    addActivity('Parallel run complete', `${event.reports.length} worker reports integrated`, 'ok', 'local'); renderAgentBoard(); if (agentBoard) agentBoard.open = false;
+  }
+};
 
 const setRunning = (value: boolean) => {
   running = value;
@@ -319,6 +436,19 @@ const populateSettings = (config: LiminalConfig) => {
   $<HTMLInputElement>('#setting-codex-executable').value = config.model.cloud.executable;
   $<HTMLInputElement>('#setting-codex-model').value = config.model.cloud.model ?? '';
   $<HTMLInputElement>('#setting-cloud-approval').checked = config.routing.requireApprovalBeforeCloud;
+  $<HTMLInputElement>('#setting-subagents-enabled').checked = config.orchestration.enabled;
+  const slotsAuto = $<HTMLInputElement>('#setting-slots-auto');
+  const maxAgents = $<HTMLInputElement>('#setting-max-local-agents');
+  slotsAuto.checked = config.orchestration.autoDetectLocalSlots;
+  maxAgents.value = String(config.orchestration.maxLocalAgents);
+  maxAgents.disabled = slotsAuto.checked;
+  $('#orchestration-detection').textContent = slotsAuto.checked && currentLocalHealth.parallelSlots
+    ? `llama.cpp reports ${currentLocalHealth.parallelSlots} parallel slots. Liminal will use at most ${Math.min(3, currentLocalHealth.parallelSlots)} local agents.`
+    : `Slot detection unavailable or disabled; using the configured limit of ${config.orchestration.maxLocalAgents}.`;
+  $<HTMLSelectElement>('#setting-context-strategy').value = config.context.strategy;
+  $('#context-strategy-help').textContent = config.context.strategy === 'opencode'
+    ? 'Keeps literal history until the context nears its limit, then replaces older exchanges with a checkpoint and preserves the recent tail.'
+    : 'Updates a bounded durable memory after every completed task and keeps a smaller literal window.';
   const autoContext = $<HTMLInputElement>('#setting-context-auto');
   const contextSize = $<HTMLInputElement>('#setting-context-size');
   autoContext.checked = config.model.local.autoDetectContextSize;
@@ -425,6 +555,12 @@ const handleAgentEvent = (event: AgentEvent) => {
 
 window.liminal.onEvent((value) => {
   if (value.type === 'agent') handleAgentEvent(value.event);
+  if (value.type === 'orchestration') handleOrchestrationEvent(value.event);
+  if (value.type === 'subagent-retry') {
+    pendingAgentRetries.set(value.taskId, { id: value.id, error: value.error });
+    pushAgentTrace(`agent-${value.taskId}`, { kind: 'progress', title: 'El agente falló', detail: value.error, status: 'error' });
+    renderAgentBoard();
+  }
   if (value.type === 'run-state') { setRunning(value.running); if (!running) { assistant = undefined; assistantText = ''; prompt.focus(); } }
   if (value.type === 'queue-updated') { queuedRuns = value.queuedRuns; renderQueue(); }
   if (value.type === 'queued-run-started') {
@@ -441,6 +577,23 @@ window.liminal.onEvent((value) => {
       approval.hidden = true; approval.classList.remove('plan-confirmation'); approval.innerHTML = '';
       if (phases) addExecutionPlan(phases);
       void window.liminal.resolveRunPlan(value.id, phases)
+        .then(() => window.liminal.snapshot())
+        .then((snapshot) => renderGrantedPermissions(snapshot.grantedPermissions))
+        .catch((error) => { addActivity('Plan confirmation failed', String(error), 'error'); setRunning(false); });
+    };
+    approval.querySelector('.approve')?.addEventListener('click', () => decide(true));
+    approval.querySelector('.deny')?.addEventListener('click', () => decide(false));
+    approval.querySelector<HTMLSelectElement>('select')?.focus();
+  }
+  if (value.type === 'orchestration-plan') {
+    approval.hidden = false;
+    approval.classList.add('plan-confirmation', 'orchestration-confirmation');
+    const cloudAvailable = currentConfig.model.cloud.enabled && currentConfig.permissions.cloud !== 'deny';
+    approval.innerHTML = `<strong>Revisa el plan real de subagentes</strong><p>${escapeHtml(value.reason)}</p><ol>${value.plan.tasks.map((task, index) => `<li><div><span>${escapeHtml(task.title)}</span><small>${escapeHtml(task.objective)}</small>${task.steps?.length ? `<ol class="task-steps">${task.steps.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}</ol>` : ''}<small><b>Archivos:</b> ${escapeHtml(task.ownedPaths.join(', '))}</small><small><b>Depende de:</b> ${escapeHtml(task.dependencies.join(', ') || 'ninguna')} · <b>Contratos:</b> ${escapeHtml(task.contractIds.join(', ') || 'ninguno')}</small><small><b>Aceptación:</b> ${escapeHtml(task.acceptance.join('; '))}</small></div><label><span class="sr-only">Modelo para ${escapeHtml(task.title)}</span><select data-orchestration-provider="${index}"><option value="local" ${task.provider === 'local' ? 'selected' : ''}>Local · Qwen</option><option value="cloud" ${task.provider === 'cloud' ? 'selected' : ''} ${cloudAvailable ? '' : 'disabled'}>Cloud · Codex</option></select></label></li>`).join('')}</ol><p class="plan-consent">Las tareas sin dependencias comunes se ejecutarán en paralelo. Al iniciar, este mismo plan se guardará en tasks.md. Codex solo queda autorizado si una tarea permanece asignada a Cloud.</p><div class="approval-actions"><button class="approve" type="button">Iniciar plan</button><button class="deny" type="button">Cancelar</button></div>`;
+    const decide = (accepted: boolean) => {
+      const providers = accepted ? value.plan.tasks.map((task, index) => ({ id: task.id, provider: approval.querySelector<HTMLSelectElement>(`[data-orchestration-provider="${index}"]`)?.value === 'cloud' ? 'cloud' as const : 'local' as const })) : undefined;
+      approval.hidden = true; approval.classList.remove('plan-confirmation', 'orchestration-confirmation'); approval.innerHTML = '';
+      void window.liminal.resolveOrchestrationPlan(value.id, providers)
         .then(() => window.liminal.snapshot())
         .then((snapshot) => renderGrantedPermissions(snapshot.grantedPermissions))
         .catch((error) => { addActivity('Plan confirmation failed', String(error), 'error'); setRunning(false); });
@@ -494,6 +647,7 @@ const beginRun = async (objective: string, task?: string, showUser = true) => {
     return;
   }
   lastRun = { objective, ...(task ? { task } : {}) };
+  parallelAgents.clear(); parallelAgentTraces.clear(); renderAgentBoard(); plannerBlock = undefined; plannerReasoning = '';
   document.querySelectorAll('[data-retry-run]').forEach((button) => button.remove());
   setRunning(true);
   autoFollow = true; const optimisticMessage = showUser ? addMessage('user', objective) : undefined; pendingOptimisticMessage = optimisticMessage; assistant = undefined; assistantText = ''; reasoningText = '';
@@ -513,6 +667,15 @@ $('#composer').addEventListener('submit', (event) => {
   event.preventDefault();
   const objective = prompt.value.trim(); if (!objective) return;
   void beginRun(objective, $<HTMLSelectElement>('#task-profile').value || undefined);
+});
+messages.addEventListener('click', (event) => {
+  const retry = (event.target as Element).closest<HTMLButtonElement>('[data-subagent-retry],[data-subagent-stop]');
+  if (!retry) return;
+  const id = retry.dataset.subagentRetry ?? retry.dataset.subagentStop!;
+  const shouldRetry = retry.dataset.subagentRetry !== undefined;
+  for (const [taskId, pending] of pendingAgentRetries) if (pending.id === id) pendingAgentRetries.delete(taskId);
+  renderAgentBoard();
+  void window.liminal.resolveSubagentRetry(id, shouldRetry).catch((error) => addActivity('Could not resolve subagent retry', String(error), 'error'));
 });
 messages.addEventListener('click', (event) => {
   const button = (event.target as Element).closest<HTMLButtonElement>('[data-retry-run]');
@@ -561,7 +724,7 @@ $('#test-local').addEventListener('click', async () => {
   $('#connection-result').textContent = 'Testing…';
   try {
     const result = await window.liminal.testLocal({ baseUrl: $<HTMLInputElement>('#setting-endpoint').value, model: $<HTMLInputElement>('#setting-local-model').value });
-    $('#connection-result').textContent = result.ok ? `Qwen is connected${result.contextSize ? ` · ${result.contextSize.toLocaleString()} context tokens` : ''}${result.temperature !== undefined ? ` · temperature ${result.temperature}` : ''}.` : `Connection failed: ${result.detail ?? 'unknown error'}`;
+    $('#connection-result').textContent = result.ok ? `Qwen is connected${result.contextSize ? ` · ${result.contextSize.toLocaleString()} context tokens` : ''}${result.temperature !== undefined ? ` · temperature ${result.temperature}` : ''}${result.parallelSlots ? ` · ${result.parallelSlots} parallel slots` : ''}.` : `Connection failed: ${result.detail ?? 'unknown error'}`;
     if (result.contextSize && $<HTMLInputElement>('#setting-context-auto').checked) {
       $<HTMLInputElement>('#setting-context-size').value = String(result.contextSize);
       $('#context-detection').textContent = `Detected ${result.contextSize.toLocaleString()} tokens via /${result.source}. Save settings to use it.`;
@@ -583,6 +746,16 @@ $<HTMLInputElement>('#setting-temperature-auto').addEventListener('change', (eve
   $('#temperature-detection').textContent = automatic ? 'The active llama.cpp temperature will be detected when settings are saved.' : 'Manual override enabled.';
 });
 $<HTMLInputElement>('#setting-reasoning-effort').addEventListener('input', updateReasoningEffortLabel);
+$<HTMLInputElement>('#setting-slots-auto').addEventListener('change', (event) => {
+  const automatic = (event.target as HTMLInputElement).checked;
+  $<HTMLInputElement>('#setting-max-local-agents').disabled = automatic;
+  $('#orchestration-detection').textContent = automatic ? 'The active llama.cpp slot count will be detected when settings are saved.' : 'Manual local-agent limit enabled.';
+});
+$<HTMLSelectElement>('#setting-context-strategy').addEventListener('change', (event) => {
+  $('#context-strategy-help').textContent = (event.target as HTMLSelectElement).value === 'opencode'
+    ? 'Keeps literal history until the context nears its limit, then replaces older exchanges with a checkpoint and preserves the recent tail.'
+    : 'Updates a bounded durable memory after every completed task and keeps a smaller literal window.';
+});
 $('#settings-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const next = structuredClone(currentConfig);
@@ -596,6 +769,10 @@ $('#settings-form').addEventListener('submit', async (event) => {
   next.model.local.reasoningEffort = reasoningEfforts[Number($<HTMLInputElement>('#setting-reasoning-effort').value)] ?? 'balanced';
   next.model.local.autoDetectContextSize = $<HTMLInputElement>('#setting-context-auto').checked;
   next.model.local.contextSize = Number($<HTMLInputElement>('#setting-context-size').value);
+  next.context.strategy = $<HTMLSelectElement>('#setting-context-strategy').value as 'opencode' | 'incremental';
+  next.orchestration.enabled = $<HTMLInputElement>('#setting-subagents-enabled').checked;
+  next.orchestration.autoDetectLocalSlots = $<HTMLInputElement>('#setting-slots-auto').checked;
+  next.orchestration.maxLocalAgents = Number($<HTMLInputElement>('#setting-max-local-agents').value);
   next.model.cloud.enabled = $<HTMLInputElement>('#setting-codex-enabled').checked;
   next.model.cloud.executable = $<HTMLInputElement>('#setting-codex-executable').value;
   const cloudModel = $<HTMLInputElement>('#setting-codex-model').value.trim();

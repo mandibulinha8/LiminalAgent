@@ -25,6 +25,7 @@ export interface LocalContextInspection {
   detail?: string;
   contextSize?: number;
   temperature?: number;
+  parallelSlots?: number;
   source?: 'props' | 'models';
 }
 
@@ -83,14 +84,29 @@ export class LocalOpenAIProvider implements ModelProvider {
       if (props.ok) {
         const value = await props.json() as any;
         const contextSize = positiveInteger(value?.default_generation_settings?.n_ctx) ?? positiveInteger(value?.n_ctx);
+        let parallelSlots = positiveInteger(value?.total_slots) ?? positiveInteger(value?.n_parallel);
         const temperature = temperatureValue(value?.default_generation_settings?.params?.temperature)
           ?? temperatureValue(value?.default_generation_settings?.temperature)
           ?? temperatureValue(value?.temperature);
-        if (contextSize || temperature !== undefined) {
-          const details = [contextSize ? `${contextSize} tokens` : undefined, temperature !== undefined ? `temperature ${temperature}` : undefined].filter(Boolean);
-          return { ok: true, ...(contextSize ? { contextSize } : {}), ...(temperature !== undefined ? { temperature } : {}), source: 'props', detail: details.join(', ') };
+        if (!parallelSlots) {
+          try {
+            const slots = await this.fetcher(`${root}/slots`, signal ? { signal } : {});
+            const slotValue = slots.ok ? await slots.json() as unknown : undefined;
+            if (Array.isArray(slotValue) && slotValue.length) parallelSlots = slotValue.length;
+          } catch { /* optional endpoint */ }
+        }
+        if (contextSize || temperature !== undefined || parallelSlots) {
+          const details = [contextSize ? `${contextSize} tokens` : undefined, temperature !== undefined ? `temperature ${temperature}` : undefined, parallelSlots ? `${parallelSlots} parallel slots` : undefined].filter(Boolean);
+          return { ok: true, ...(contextSize ? { contextSize } : {}), ...(temperature !== undefined ? { temperature } : {}), ...(parallelSlots ? { parallelSlots } : {}), source: 'props', detail: details.join(', ') };
         }
       }
+      try {
+        const slots = await this.fetcher(`${root}/slots`, signal ? { signal } : {});
+        if (slots.ok) {
+          const value = await slots.json() as unknown;
+          if (Array.isArray(value) && value.length) return { ok: true, parallelSlots: value.length, source: 'props', detail: `${value.length} parallel slots` };
+        }
+      } catch { /* older or disabled slots endpoints fall through to model metadata */ }
       const models = await this.fetcher(`${api}/models`, signal ? { signal } : {});
       if (!models.ok) return { ok: false, detail: `HTTP ${models.status}` };
       const value = await models.json() as any;

@@ -1,7 +1,24 @@
 import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import type { ModelMode, Session } from '@liminal/shared';
 import { createId, emptyUsageLedger, nowIso } from '@liminal/shared';
+
+const pendingSaves = new Map<string, Promise<void>>();
+const transientRenameErrors = new Set(['EACCES', 'EBUSY', 'EEXIST', 'EPERM']);
+
+const replaceWithRetry = async (temporary: string, target: string): Promise<void> => {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temporary, target);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!code || !transientRenameErrors.has(code) || attempt >= 6) throw error;
+      await delay(25 * 2 ** attempt);
+    }
+  }
+};
 
 export class SessionStore {
   constructor(private readonly directory: string) {}
@@ -14,9 +31,25 @@ export class SessionStore {
     await mkdir(this.directory, { recursive: true });
     session.updatedAt = nowIso();
     const target = path.join(this.directory, `${session.id}.json`);
-    const temporary = `${target}.${process.pid}.tmp`;
-    await writeFile(temporary, JSON.stringify(session, null, 2), { encoding: 'utf8', mode: 0o600 });
-    await rename(temporary, target);
+    const serialized = JSON.stringify(session, null, 2);
+    const previous = pendingSaves.get(target) ?? Promise.resolve();
+    const operation = previous.catch(() => undefined).then(async () => {
+      const temporary = `${target}.${process.pid}.${createId()}.tmp`;
+      try {
+        await writeFile(temporary, serialized, { encoding: 'utf8', mode: 0o600 });
+        await replaceWithRetry(temporary, target);
+      } finally {
+        await unlink(temporary).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+      }
+    });
+    pendingSaves.set(target, operation);
+    try {
+      await operation;
+    } finally {
+      if (pendingSaves.get(target) === operation) pendingSaves.delete(target);
+    }
   }
   async load(id: string): Promise<Session> {
     if (!/^[a-zA-Z0-9-]+$/.test(id)) throw new Error('Invalid session identifier');
