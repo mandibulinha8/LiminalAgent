@@ -129,6 +129,8 @@ export const configSchema = z.object({
     git: permissionSchema.default('allow'),
     cloud: permissionSchema.default('ask'),
     mcp: permissionSchema.default('ask'),
+    /** Plugin tools without an asserted category use this one (X4.4). */
+    plugin: permissionSchema.default('ask'),
   }),
   context: z.object({
     strategy: z.enum(['opencode', 'incremental']).default('opencode'),
@@ -147,6 +149,11 @@ export const configSchema = z.object({
   /** Post-edit formatters (T6): glob -> command run after a successful write/edit. */
   formatters: z.record(z.string().min(1), z.string().min(1)).default({}),
   skills: z.array(z.string().min(1)).default([]),
+  /** Plugin sources (X4.2): npm package names, local paths, `file://` URLs, or `{ package, options }`. */
+  plugins: z.array(z.union([
+    z.string().min(1),
+    z.object({ package: z.string().min(1), options: z.record(z.string(), z.unknown()).default({}) }),
+  ])).default([]),
   commands: z.record(z.string().min(1), z.object({
     template: z.string().min(1),
     description: z.string().optional(),

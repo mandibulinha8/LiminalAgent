@@ -5,6 +5,7 @@ export * from './background.js';
 export * from './commands.js';
 export * from './formatters.js';
 export * from './patch.js';
+export * from './plugins.js';
 export * from './context.js';
 export * from './frontmatter.js';
 export * from './mcp.js';

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { QuestionAnswer, QuestionHandler, QuestionSpec } from '@liminal/shared';
 import { createQuestionTool, parseQuestionAnswer, ToolRegistry } from './tools.js';
 
-const denyAll = { read: 'deny', write: 'deny', shell: 'deny', git: 'deny', cloud: 'deny', mcp: 'deny' } as const;
+const denyAll = { read: 'deny', write: 'deny', shell: 'deny', git: 'deny', cloud: 'deny', mcp: 'deny', plugin: 'deny' } as const;
 const workspace = process.cwd();
 
 const answeringHandler = (answers: QuestionAnswer[]): QuestionHandler & { seen: QuestionSpec[][] } => {

@@ -9,6 +9,7 @@ import { formatFile } from './formatters.js';
 import { InstructionsLoader } from './instructions.js';
 import { renderSkillCatalog, type SkillCatalog } from './skills.js';
 import type { McpManager } from './mcp.js';
+import type { PluginManager } from './plugins.js';
 import { RoutingEngine, type RoutingSignal, type RoutingState } from './routing.js';
 import { SessionStore } from './session.js';
 import { SubagentRunner } from './subagents.js';
@@ -31,6 +32,8 @@ export interface AgentDependencies {
   mcp?: McpManager;
   /** Agent profile registry; enables agent resolution, gating, steps limits, and model overrides. */
   agents?: AgentRegistry;
+  /** Plugin manager (X4): hooks wrap model requests, tool calls, and session events. */
+  plugins?: PluginManager;
 }
 
 const message = (role: Message['role'], content: string, extras?: Partial<Message>): Message => ({ id: createId(), role, content, createdAt: nowIso(), ...extras });
@@ -114,6 +117,7 @@ export class AgentEngine {
       ...(options?.subagentCap !== undefined ? { cap: options.subagentCap } : {}),
       ...(this.deps.skills ? { skills: this.deps.skills } : {}),
       ...(this.deps.mcp ? { mcpManager: this.deps.mcp } : {}),
+      ...(this.deps.plugins ? { plugins: this.deps.plugins } : {}),
       onEvent: (event: AgentEvent) => this.emit(event),
       onChildReport: (update) => {
         // Terminal child reports re-enter the parent conversation so the model
@@ -233,6 +237,8 @@ export class AgentEngine {
         const contextIds = new Set(contextMessages.map((item) => item.id));
         const selectedMessages = session.messages.filter((item) => contextIds.has(item.id)).length;
         this.emit({ type: 'context-status', characters: contextCharacters, maximum: contextMaximum, messages: selectedMessages, originalMessages: session.messages.length, compacted: selectedMessages < session.messages.length });
+        // X4: plugins may transform the messages of every model request.
+        if (this.deps.plugins) await this.deps.plugins.beforeModelRequest({ messages: generationMessages, provider: providerKind });
         started = Date.now();
         result = await provider.generate({
           messages: generationMessages,
@@ -259,6 +265,7 @@ export class AgentEngine {
             this.emit({ type: 'provider-tool', provider: providerKind, name: event.name, input: event.input, output: event.output, ok: event.ok });
           }
         });
+        if (this.deps.plugins) await this.deps.plugins.afterModelRequest({ messages: generationMessages, provider: providerKind, result });
         if (providerKind === 'local' && result.toolCalls.length) this.emit({ type: 'iteration-completed', provider: 'local', message: result.content, hasToolCalls: true });
         this.recordRequest(session, providerKind, Date.now() - started, result.usage);
       } catch (error) {
@@ -326,9 +333,11 @@ export class AgentEngine {
           }
           this.emit({ type: 'tool-started', name: call.name, input });
           const toolContext = { workspace: session.workspace, ...(options?.signal ? { signal: options.signal } : {}) };
+          if (this.deps.plugins) await this.deps.plugins.beforeTool({ tool: call.name, input });
           const toolResult = call.name === 'subagent' && subagentTool?.execute
             ? await subagentTool.execute(input, { ...toolContext, timeoutMs: subagentTool.timeoutMs })
             : await this.deps.tools.execute(call.name, input, toolContext, (request) => this.emit({ type: 'approval-required', request }), allowedTools);
+          if (this.deps.plugins) await this.deps.plugins.afterTool({ tool: call.name, input, result: toolResult });
           this.emit({ type: 'tool-finished', name: call.name, input, result: toolResult });
           // T6: run the configured formatter after a successful file edit.
           if (toolResult.ok) await this.maybeFormat(session, call.name, input, options?.signal);
@@ -615,5 +624,5 @@ export class AgentEngine {
     else { session.usage.cloudRequests++; session.usage.cloudDurationMs += duration; addUsage(session.usage.cloudTokens, usage); }
     this.emit({ type: 'usage-updated', usage: structuredClone(session.usage) });
   }
-  private emit(event: AgentEvent): void { this.deps.onEvent?.(event); }
+  private emit(event: AgentEvent): void { this.deps.onEvent?.(event); void this.deps.plugins?.sessionEvent(event); }
 }

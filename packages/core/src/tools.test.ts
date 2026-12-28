@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { createDefaultTools, isDestructiveCommand, ToolRegistry } from './tools.js';
 import { RememberingApprovalHandler } from './permissions.js';
 
-const levels = { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow' } as const;
+const levels = { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' } as const;
 describe('tools', () => {
   it('blocks traversal and performs targeted edits', async () => {
     const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-tools-'));

@@ -6,6 +6,7 @@ import { createMcpTools } from './mcp.js';
 import type { McpManager } from './mcp.js';
 import { SessionStore } from './session.js';
 import type { SkillCatalog } from './skills.js';
+import type { PluginManager } from './plugins.js';
 import { createDefaultTools, createPatchTool, createSkillTool, ToolRegistry } from './tools.js';
 
 const REPORT_CHARACTERS = 4_000;
@@ -29,6 +30,8 @@ export interface SubagentRunnerDeps {
   cap?: number;
   skills?: SkillCatalog;
   mcpManager?: McpManager;
+  /** Plugin manager shared with the parent run (X4): child runs get plugin tools and hooks. */
+  plugins?: PluginManager;
 }
 
 interface ChildRun {
@@ -65,6 +68,7 @@ export class SubagentRunner {
       git: config.permissions.git,
       cloud: config.permissions.cloud,
       mcp: config.permissions.mcp,
+      plugin: config.permissions.plugin,
     };
     // The subagent tool itself is injected by AgentEngine (which owns depth and
     // cap accounting), so the child registry carries only the standard tools.
@@ -73,6 +77,7 @@ export class SubagentRunner {
       createPatchTool(config.context.maxToolOutputCharacters),
       ...(this.deps.skills && (this.deps.skills.size || this.deps.mcpManager) ? [createSkillTool(this.deps.skills, this.deps.mcpManager ? { manager: this.deps.mcpManager } : undefined)] : []),
       ...(this.deps.mcpManager ? createMcpTools(this.deps.mcpManager) : []),
+      ...(this.deps.plugins ? this.deps.plugins.tools() : []),
     ];
     return new ToolRegistry(tools, levels, this.deps.approvals);
   }
@@ -152,6 +157,7 @@ export class SubagentRunner {
       agents: this.deps.agents,
       ...(this.deps.skills ? { skills: this.deps.skills } : {}),
       ...(this.deps.mcpManager ? { mcp: this.deps.mcpManager } : {}),
+      ...(this.deps.plugins ? { plugins: this.deps.plugins } : {}),
       onEvent: (event: AgentEvent) => {
         // Forward meaningful progress; keep the parent feed concise.
         if (event.type === 'iteration-completed') this.emit({ type: 'subagent-update', sessionID: session.id, agent: agentId, status: 'running', message: event.message || 'working…' });

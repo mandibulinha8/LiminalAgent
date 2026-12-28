@@ -77,7 +77,7 @@ describe('engine formats after write/edit', () => {
     constructor(private readonly results: GenerationResult[]) {}
     async generate(request: GenerationRequest): Promise<GenerationResult> { this.requests.push(request); const value = this.results.shift(); if (!value) throw new Error('empty queue'); return value; }
   }
-  const levels = { read: 'allow' as const, write: 'allow' as const, shell: 'allow' as const, git: 'allow' as const, cloud: 'ask' as const, mcp: 'allow' as const };
+  const levels = { read: 'allow' as const, write: 'allow' as const, shell: 'allow' as const, git: 'allow' as const, cloud: 'ask' as const, mcp: 'allow' as const, plugin: 'allow' as const };
   const approvals = { approve: async () => true };
 
   it('formats a written file and emits a formatted event (T6)', async () => {

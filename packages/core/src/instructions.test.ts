@@ -160,7 +160,7 @@ describe('agent instructions integration', () => {
     const approvals = { approve: async () => true };
     const engine = new AgentEngine({
       config, local, cloud: { id: 'cloud', kind: 'cloud', capabilities: { streaming: true, toolCalling: true, usage: true }, generate: async () => ({ content: '', toolCalls: [] }) } as ModelProvider,
-      tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow' }, approvals),
+      tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals),
       sessions: new SessionStore(path.join(workspace, '.sessions')), approvals,
       instructions: isolatedLoader(workspace),
       onEvent: (event) => { events.push(event as { type: string; sources?: string[] }); },

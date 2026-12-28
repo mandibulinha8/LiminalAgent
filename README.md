@@ -12,6 +12,7 @@ Simple work remains one agent with one conversation and shared state. Complex wo
 - Supported non-interactive Codex CLI integration via `codex exec --json`
 - Read, write, targeted edit, directory, search, shell, and Git tools
 - Structured `question` tool: numbered options plus free text in the terminal, a dialog in the desktop app; dismissing it cancels the question
+- Plugins: custom tools, lifecycle hooks, and per-plugin storage from `.opencode/plugins/` or config entries — OpenCode V2 `Plugin.define` plugins load unmodified, with hot reload (see [`docs/plugins.md`](./docs/plugins.md))
 - Workspace path containment, bounded output, timeouts, cancellation, and approvals
 - Versioned local sessions, resume/list support, and selectable OpenCode-style checkpoint or incremental context management with explicit retry or approved Codex recovery
 - Separate local/cloud request, duration, escalation, and reported-token accounting
@@ -265,7 +266,7 @@ Codex runs with `--sandbox workspace-write` and `--ephemeral`. Authentication an
 
 ## Permissions
 
-Each category is `allow`, `ask`, or `deny`: read, file edits, shell, Git, and cloud. Defaults allow reads/Git, ask for edits/shell/cloud, and always reject recognized destructive shell commands. Headless execution denies any approval that cannot be requested from a TTY; use `--yes` to approve non-cloud edit/shell prompts. The `question` tool is interaction, not access: it carries no permission category, and dismissing it (terminal EOF, the Dismiss button, or closing the window) cancels the question so the model can continue or stop.
+Each category is `allow`, `ask`, or `deny`: read, file edits, shell, Git, and cloud. Defaults allow reads/Git, ask for edits/shell/cloud, and always reject recognized destructive shell commands. Headless execution denies any approval that cannot be requested from a TTY; use `--yes` to approve non-cloud edit/shell prompts. The `question` tool is interaction, not access: it carries no permission category, and dismissing it (terminal EOF, the Dismiss button, or closing the window) cancels the question so the model can continue or stop. Plugin tools without an asserted category belong to the dedicated `plugin` category (default `ask`, configured via `permissions.plugin`) and their approvals name the owner as `<tool> (plugin:<id>)`; plugin tools that assert an existing category follow that category instead.
 
 An accepted `ask` prompt grants that permission category for the current Liminal launch. For example, approving the first `write_file` also permits later `edit_file` and `write_file` calls until `/exit`; shell and cloud are remembered independently. Denials are not remembered, `/clear` preserves launch permissions, and restarting Liminal resets them. `/status` lists the categories granted for the current launch. Destructive command patterns remain denied regardless of remembered shell permission.
 

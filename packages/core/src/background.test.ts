@@ -13,7 +13,7 @@ const waitFor = async (condition: () => boolean, timeoutMs = 5_000): Promise<voi
   }
 };
 
-const levels = { read: 'allow' as const, write: 'allow' as const, shell: 'allow' as const, git: 'allow' as const, cloud: 'ask' as const, mcp: 'allow' as const };
+const levels = { read: 'allow' as const, write: 'allow' as const, shell: 'allow' as const, git: 'allow' as const, cloud: 'ask' as const, mcp: 'allow' as const, plugin: 'allow' as const };
 const approvals = { approve: async () => true };
 
 describe('BackgroundProcessManager', () => {

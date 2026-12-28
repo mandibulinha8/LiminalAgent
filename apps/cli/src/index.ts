@@ -5,7 +5,7 @@ import { stdin, stdout } from 'node:process';
 import { Command } from 'commander';
 import pino from 'pino';
 import { loadConfig } from '@liminal/config';
-import { AgentEngine, AgentRegistry, BackgroundProcessManager, CommandRegistry, createDefaultTools, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, mapCommandModel, McpManager, parseQuestionAnswer, RememberingApprovalHandler, renderCommand, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
+import { AgentEngine, AgentRegistry, BackgroundProcessManager, CommandRegistry, createDefaultTools, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, mapCommandModel, McpManager, parseQuestionAnswer, PluginManager, RememberingApprovalHandler, renderCommand, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
 import { CodexCliProvider, LocalOpenAIProvider } from '@liminal/providers';
 import type { AgentEvent, ApprovalHandler, ApprovalRequest, ModelMode, ProviderKind, QuestionAnswer, QuestionHandler, QuestionSpec, Session } from '@liminal/shared';
 import { createId, nowIso } from '@liminal/shared';
@@ -91,6 +91,7 @@ const levels = {
   git: config.permissions.git,
   cloud: config.permissions.cloud,
   mcp: config.permissions.mcp,
+  plugin: config.permissions.plugin,
 };
 const skills = await SkillCatalog.discover(workspace, config.skills);
 const mcpManager = await McpManager.connect(config.mcp, {
@@ -102,6 +103,18 @@ const mcpManager = await McpManager.connect(config.mcp, {
   },
 });
 const mcpTools = config.permissions.mcp === 'deny' ? [] : createMcpTools(mcpManager);
+// X4: plugins from .opencode/plugins/ and config `plugins`. A broken plugin is an issue, never fatal.
+const plugins = await PluginManager.create(workspace, config.plugins, {
+  maxOutput: config.context.maxToolOutputCharacters,
+  onIssue: (issue) => { if (tui) tui.add('plugin', `${issue.source}: ${issue.message}`, 'warning'); else stdout.write(`\n[plugin] ${issue.source}: ${issue.message}\n`); },
+  // X4.5 hot reload: swap plugin tools in the running registry without a restart.
+  onReload: (manager) => {
+    tools.replacePluginTools(manager.tools());
+    const ids = manager.pluginIds();
+    if (tui) tui.add('plugin', `plugins reloaded: ${ids.join(', ') || '(none)'}`, 'muted');
+    else stdout.write(`\n[plugin] reloaded: ${ids.join(', ') || '(none)'}\n`);
+  },
+});
 // Background shell processes (T3): report completion without blocking the loop.
 const background = new BackgroundProcessManager({
   onFinish: (notification) => {
@@ -116,7 +129,8 @@ const background = new BackgroundProcessManager({
 process.once('exit', () => background.cancelAll());
 // T1: the question tool is interaction, not access — no permission category.
 const questions: QuestionHandler = tui ?? new TerminalQuestions();
-const tools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, background), createPatchTool(config.context.maxToolOutputCharacters), createQuestionTool(questions), ...(skills.size || mcpManager.skills().length ? [createSkillTool(skills, { manager: mcpManager })] : []), ...mcpTools], levels, approvals);
+const tools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, background), createPatchTool(config.context.maxToolOutputCharacters), createQuestionTool(questions), ...(skills.size || mcpManager.skills().length ? [createSkillTool(skills, { manager: mcpManager })] : []), ...mcpTools, ...plugins.tools()], levels, approvals);
+plugins.watch();
 // Agent profiles (OpenCode-compatible): built-ins, ~/.config/opencode/agents,
 // .opencode/agents, and config entries. The --agent flag must name a real agent.
 const agents = await AgentRegistry.discover(workspace, config.agents);
@@ -155,7 +169,7 @@ const local = new LocalOpenAIProvider({
 });
 const cloudOptions = { executable: config.model.cloud.executable, timeoutMs: config.model.cloud.timeoutMs, ...(config.model.cloud.model ? { model: config.model.cloud.model } : {}) };
 const cloud = new CodexCliProvider(cloudOptions);
-const engine = new AgentEngine({ config, local, cloud, tools, sessions, approvals, onEvent: renderEvent, skills, mcp: mcpManager, agents });
+const engine = new AgentEngine({ config, local, cloud, tools, sessions, approvals, onEvent: renderEvent, skills, mcp: mcpManager, agents, plugins });
 // Re-discovered before every custom command execution so edits apply immediately.
 let commands = await CommandRegistry.discover(workspace, config.commands);
 

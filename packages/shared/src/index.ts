@@ -92,7 +92,7 @@ export interface ModelProvider {
 }
 
 export type PermissionLevel = 'allow' | 'ask' | 'deny';
-export type PermissionKind = 'read' | 'write' | 'shell' | 'git' | 'cloud' | 'mcp';
+export type PermissionKind = 'read' | 'write' | 'shell' | 'git' | 'cloud' | 'mcp' | 'plugin';
 
 export interface ToolContext {
   workspace: string;
@@ -114,6 +114,8 @@ export interface ToolSpec {
   permission?: PermissionKind;
   /** Marks a user-interaction tool (e.g. question): interaction, not workspace access. */
   interaction?: boolean;
+  /** Owning plugin id for tools registered through a plugin (X4.4 `plugin:<id>` action). */
+  pluginId?: string;
   timeoutMs: number;
   destructive?: boolean;
   execute(input: unknown, context: ToolContext): Promise<ToolResult>;

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { configSchema, loadConfig, type LiminalConfig } from '@liminal/config';
-import { AgentEngine, AgentRegistry, BackgroundProcessManager, createDefaultTools, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, McpManager, MultiAgentOrchestrator, RememberingApprovalHandler, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
+import { AgentEngine, AgentRegistry, BackgroundProcessManager, createDefaultTools, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, McpManager, MultiAgentOrchestrator, PluginManager, RememberingApprovalHandler, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
 import { CodexCliProvider, LocalOpenAIProvider, type LocalContextInspection } from '@liminal/providers';
 import type { AgentEvent, ApprovalHandler, ApprovalRequest, ExecutionParticipantUsage, ExecutionRunUsage, MessageAttachment, ModelMode, OrchestrationEvent, OrchestrationPlan, ProviderKind, QueuedRun, QuestionAnswer, QuestionHandler, QuestionSpec, Session, ToolSpec, Usage, UsageLedger } from '@liminal/shared';
 import type { DesktopEvent, DesktopSnapshot } from './contracts.js';
@@ -25,6 +25,7 @@ let agentRegistry: AgentRegistry | undefined;
 /** Agent picked from the composer; wins over the persisted session agent. */
 let selectedAgent: string | undefined;
 let mcpManager: McpManager | undefined;
+let pluginManager: PluginManager | undefined;
 let mcpTools: ToolSpec[] = [];
 let runtimeGeneration = 0;
 let drainQueueAfterRun = true;
@@ -287,13 +288,22 @@ const initialize = async (nextWorkspace: string, selected = true): Promise<void>
   await mcpManager?.disconnect().catch(() => undefined);
   mcpManager = await McpManager.connect(config.mcp, { maxOutputCharacters: config.context.maxToolOutputCharacters, approvals });
   mcpTools = config.permissions.mcp === 'deny' ? [] : createMcpTools(mcpManager);
-  runtimeTools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, backgroundManager), createPatchTool(config.context.maxToolOutputCharacters), createQuestionTool(new DesktopQuestions()), ...(skillCatalog.size || mcpManager.skills().length ? [createSkillTool(skillCatalog, { manager: mcpManager })] : []), ...mcpTools], {
+  // X4: plugins (.opencode/plugins/ + config `plugins`); a broken plugin warns but never blocks.
+  pluginManager?.dispose();
+  pluginManager = await PluginManager.create(workspace, config.plugins, {
+    maxOutput: config.context.maxToolOutputCharacters,
+    onIssue: (issue) => console.warn(`[plugin] ${issue.source}: ${issue.message}`),
+    // X4.5 hot reload: swap plugin tools in the running registry.
+    onReload: (manager) => { runtimeTools?.replacePluginTools(manager.tools()); },
+  });
+  runtimeTools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, backgroundManager), createPatchTool(config.context.maxToolOutputCharacters), createQuestionTool(new DesktopQuestions()), ...(skillCatalog.size || mcpManager.skills().length ? [createSkillTool(skillCatalog, { manager: mcpManager })] : []), ...mcpTools, ...pluginManager.tools()], {
     read: config.permissions.read,
     write: config.permissions.fileEdits,
     shell: config.permissions.shell,
     git: config.permissions.git,
     cloud: config.permissions.cloud,
     mcp: config.permissions.mcp,
+    plugin: config.permissions.plugin,
   }, approvals);
   engine = new AgentEngine({
     config,
@@ -304,12 +314,14 @@ const initialize = async (nextWorkspace: string, selected = true): Promise<void>
     approvals,
     skills: skillCatalog,
     mcp: mcpManager,
+    ...(pluginManager ? { plugins: pluginManager } : {}),
     ...(agentRegistry ? { agents: agentRegistry } : {}),
     onEvent: (event: AgentEvent) => {
       activeUsageCollector?.observeAgent(event);
       if (generation === runtimeGeneration && event.type !== 'approval-required') send({ type: 'agent', event });
     },
   });
+  pluginManager.watch();
   activeSession = undefined;
   if (workspaceSelected) await rememberWorkspace(workspace);
 };

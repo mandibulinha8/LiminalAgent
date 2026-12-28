@@ -337,6 +337,7 @@ export const createQuestionTool = (handler: QuestionHandler, maxOutput = MAX_DEF
 
 export class ToolRegistry {
   private readonly tools = new Map<string, ToolSpec>();
+  private readonly pluginToolNames = new Set<string>();
   private readonly aliases: Record<string, string> = { read_file: 'read', write_file: 'write', edit_file: 'edit', list_directory: 'list', search_files: 'glob', search_content: 'grep', run_command: 'shell' };
   constructor(tools: ToolSpec[], private readonly levels: Record<PermissionKind, PermissionLevel>, private readonly approvals: ApprovalHandler) { for (const tool of tools) this.tools.set(tool.definition.name, tool); }
   /** Tool definitions, optionally restricted to an allowlist of canonical names (agent gating). */
@@ -352,6 +353,12 @@ export class ToolRegistry {
   }
   /** Canonical names of every registered tool (for policy filtering). */
   names(): string[] { return [...this.tools.keys()]; }
+  /** X4.5: replace the plugin-owned tools after a hot reload (names previously added here are removed). */
+  replacePluginTools(pluginTools: ToolSpec[]): void {
+    for (const name of this.pluginToolNames) this.tools.delete(name);
+    this.pluginToolNames.clear();
+    for (const tool of pluginTools) { this.tools.set(tool.definition.name, tool); this.pluginToolNames.add(tool.definition.name); }
+  }
   async execute(name: string, input: unknown, context: Omit<ToolContext, 'timeoutMs'>, onApproval?: (request: Parameters<ApprovalHandler['approve']>[0]) => void, allowed?: Set<string>): Promise<ToolResult> {
     const resolved = this.aliases[name] ?? name;
     const tool = this.tools.get(resolved);
@@ -360,9 +367,10 @@ export class ToolRegistry {
     // Interaction tools (question) carry no permission category and always run.
     if (tool.permission !== undefined) {
       const level = this.levels[tool.permission];
-      if (level === 'deny') return failure(`${tool.permission} permission is denied`, 'permission');
+      const action = tool.pluginId ? `${tool.definition.name} (plugin:${tool.pluginId})` : tool.definition.name;
+      if (level === 'deny') return failure(`${action} permission is denied`, 'permission');
       if (level === 'ask' && !this.approvals.isApproved?.(tool.permission)) {
-        const request = { tool: name, permission: tool.permission, input, reason: `${name} requires ${tool.permission} permission` };
+        const request = { tool: name, permission: tool.permission, input, reason: `${action} requires ${tool.permission} permission` };
         onApproval?.(request);
         if (!(await this.approvals.approve(request))) return failure('User denied permission', 'permission');
       }
