@@ -56,7 +56,7 @@ export interface SharedContext {
   summaryCursor: number;
 }
 
-export const buildSharedContext = (session: Session, maxCharacters: number, effort: ReasoningEffort = 'balanced'): SharedContext => {
+export const buildSharedContext = (session: Session, maxCharacters: number, effort: ReasoningEffort = 'balanced', instructions?: string): SharedContext => {
   const summary = session.taskState.contextSummary ?? '';
   const summaryCursor = Math.min(session.taskState.summaryCursor ?? 0, session.messages.length);
   const eligibleMessages = session.messages.slice(summaryCursor).filter((item) => item.metadata?.['kind'] !== 'memory-update');
@@ -72,7 +72,7 @@ export const buildSharedContext = (session: Session, maxCharacters: number, effo
     session.taskState.verifiedOutcomes.length ? `Verified outcomes:\n${session.taskState.verifiedOutcomes.join('\n')}` : '',
   ].filter(Boolean).join('\n\n');
   const workspacePrompt = `Active workspace: ${session.workspace}\nThe user's references to "this project", "the repository", or similar wording refer to this active workspace. Inspect its files with tools before describing its purpose or architecture. Never substitute Liminal's own architecture unless Liminal is the active workspace.`;
-  const systemSections = [systemPrompt, reasoningGuidance[effort], workspacePrompt, durable, ...activeInstructions].filter(Boolean);
+  const systemSections = [systemPrompt, reasoningGuidance[effort], workspacePrompt, ...(instructions?.trim() ? [instructions.trim()] : []), durable, ...activeInstructions].filter(Boolean);
   // Some llama.cpp Jinja templates reject any system role except the first message.
   // Keep all durable and active instructions in that single leading message.
   const prefix: Message[] = [{ id: 'system', role: 'system', content: systemSections.join('\n\n'), createdAt: session.createdAt }];
@@ -91,7 +91,7 @@ export const buildSharedContext = (session: Session, maxCharacters: number, effo
   return { prefix, recent: normalizeConversation(recent), summary, summaryCursor };
 };
 
-export function buildContext(session: Session, maxCharacters: number, effort: ReasoningEffort = 'balanced'): Message[] {
-  const shared = buildSharedContext(session, maxCharacters, effort);
+export function buildContext(session: Session, maxCharacters: number, effort: ReasoningEffort = 'balanced', instructions?: string): Message[] {
+  const shared = buildSharedContext(session, maxCharacters, effort, instructions);
   return [...shared.prefix, ...shared.recent];
 }
