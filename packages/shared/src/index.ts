@@ -110,10 +110,36 @@ export interface ToolResult {
 
 export interface ToolSpec {
   definition: ToolDefinition;
-  permission: PermissionKind;
+  /** Permission category. Interaction tools omit it and skip permission levels entirely. */
+  permission?: PermissionKind;
+  /** Marks a user-interaction tool (e.g. question): interaction, not workspace access. */
+  interaction?: boolean;
   timeoutMs: number;
   destructive?: boolean;
   execute(input: unknown, context: ToolContext): Promise<ToolResult>;
+}
+
+export interface QuestionOption {
+  label: string;
+  description?: string | undefined;
+}
+
+export interface QuestionSpec {
+  /** Short label for the question (max 30 characters). */
+  header: string;
+  prompt: string;
+  options?: QuestionOption[] | undefined;
+  multiple?: boolean | undefined;
+}
+
+export interface QuestionAnswer {
+  header: string;
+  answer: string;
+}
+
+/** Structured questions to the user; resolving with undefined means dismissed/cancelled. */
+export interface QuestionHandler {
+  ask(questions: QuestionSpec[]): Promise<QuestionAnswer[] | undefined>;
 }
 
 export interface ApprovalRequest {

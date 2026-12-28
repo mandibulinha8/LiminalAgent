@@ -11,6 +11,7 @@ Simple work remains one agent with one conversation and shared state. Complex wo
 - llama.cpp OpenAI-compatible streaming and function/tool calls
 - Supported non-interactive Codex CLI integration via `codex exec --json`
 - Read, write, targeted edit, directory, search, shell, and Git tools
+- Structured `question` tool: numbered options plus free text in the terminal, a dialog in the desktop app; dismissing it cancels the question
 - Workspace path containment, bounded output, timeouts, cancellation, and approvals
 - Versioned local sessions, resume/list support, and selectable OpenCode-style checkpoint or incremental context management with explicit retry or approved Codex recovery
 - Separate local/cloud request, duration, escalation, and reported-token accounting
@@ -264,7 +265,7 @@ Codex runs with `--sandbox workspace-write` and `--ephemeral`. Authentication an
 
 ## Permissions
 
-Each category is `allow`, `ask`, or `deny`: read, file edits, shell, Git, and cloud. Defaults allow reads/Git, ask for edits/shell/cloud, and always reject recognized destructive shell commands. Headless execution denies any approval that cannot be requested from a TTY; use `--yes` to approve non-cloud edit/shell prompts.
+Each category is `allow`, `ask`, or `deny`: read, file edits, shell, Git, and cloud. Defaults allow reads/Git, ask for edits/shell/cloud, and always reject recognized destructive shell commands. Headless execution denies any approval that cannot be requested from a TTY; use `--yes` to approve non-cloud edit/shell prompts. The `question` tool is interaction, not access: it carries no permission category, and dismissing it (terminal EOF, the Dismiss button, or closing the window) cancels the question so the model can continue or stop.
 
 An accepted `ask` prompt grants that permission category for the current Liminal launch. For example, approving the first `write_file` also permits later `edit_file` and `write_file` calls until `/exit`; shell and cloud are remembered independently. Denials are not remembered, `/clear` preserves launch permissions, and restarting Liminal resets them. `/status` lists the categories granted for the current launch. Destructive command patterns remain denied regardless of remembered shell permission.
 

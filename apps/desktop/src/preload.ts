@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { DesktopEvent, DesktopSnapshot, WorkspaceInspection } from './contracts.js';
 import type { LiminalConfig } from '@liminal/config';
 import type { LocalContextInspection } from '@liminal/providers';
-import type { ExecutionPhase, MessageAttachment, ModelMode } from '@liminal/shared';
+import type { ExecutionPhase, MessageAttachment, ModelMode, QuestionAnswer } from '@liminal/shared';
 
 const api = {
   snapshot: (): Promise<DesktopSnapshot> => ipcRenderer.invoke('liminal:snapshot'),
@@ -16,6 +16,7 @@ const api = {
   setMode: (mode: ModelMode): Promise<ModelMode> => ipcRenderer.invoke('liminal:mode-set', mode),
   selectAgent: (agent: string | undefined): Promise<DesktopSnapshot> => ipcRenderer.invoke('liminal:agent-select', agent),
   resolveApproval: (id: string, approved: boolean): Promise<void> => ipcRenderer.invoke('liminal:approval-resolve', { id, approved }),
+  resolveQuestion: (id: string, answers: QuestionAnswer[] | undefined): Promise<void> => ipcRenderer.invoke('liminal:question-resolve', { id, answers }),
   resolveRunPlan: (id: string, phases?: ExecutionPhase[]): Promise<void> => ipcRenderer.invoke('liminal:run-plan-resolve', { id, phases }),
   resolveOrchestrationPlan: (id: string, providers?: Array<{ id: string; provider: 'local' | 'cloud' }>): Promise<void> => ipcRenderer.invoke('liminal:orchestration-plan-resolve', { id, providers }),
   resolveSubagentRetry: (id: string, retry: boolean): Promise<void> => ipcRenderer.invoke('liminal:subagent-retry-resolve', { id, retry }),

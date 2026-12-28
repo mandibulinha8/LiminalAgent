@@ -1,7 +1,8 @@
 import { emitKeypressEvents } from 'node:readline';
 import type { Key } from 'node:readline';
 import type { ReadStream, WriteStream } from 'node:tty';
-import type { AgentEvent, ApprovalHandler, ApprovalRequest, ModelMode, UsageLedger } from '@liminal/shared';
+import { parseQuestionAnswer } from '@liminal/core';
+import type { AgentEvent, ApprovalHandler, ApprovalRequest, ModelMode, QuestionAnswer, QuestionHandler, QuestionSpec, UsageLedger } from '@liminal/shared';
 
 type Tone = 'plain' | 'local' | 'cloud' | 'success' | 'warning' | 'error' | 'muted' | 'input' | 'diff-add' | 'diff-remove' | 'diff-header';
 interface TimelineItem { tag: string; text: string; tone: Tone; }
@@ -122,7 +123,7 @@ export function renderFrame(state: FrameState, columns: number, rows: number, co
   return [header, ...visible, status, input, help].join('\n');
 }
 
-export class NativeTui implements ApprovalHandler {
+export class NativeTui implements ApprovalHandler, QuestionHandler {
   private readonly state: FrameState;
   private renderPending = false;
   private activeAbort: AbortController | undefined;
@@ -206,6 +207,19 @@ export class NativeTui implements ApprovalHandler {
     const approved = /^(y|yes)$/i.test(answer.trim());
     this.add(approved ? 'approved' : this.activeAbort?.signal.aborted ? 'cancelled' : 'denied', detail, approved ? 'success' : 'error');
     return approved;
+  }
+
+  /** T1: structured questions in the timeline; numbers select options, free text passes through, empty input dismisses. */
+  async ask(questions: QuestionSpec[]): Promise<QuestionAnswer[] | undefined> {
+    const answers: QuestionAnswer[] = [];
+    for (const question of questions) {
+      this.add('question', `${question.header} — ${question.prompt}`, 'warning');
+      for (const [index, option] of (question.options ?? []).entries()) this.add('question', `  ${index + 1}) ${option.label}${option.description ? ` — ${option.description}` : ''}`, 'muted');
+      const answer = (await this.readInput(question.options?.length ? (question.multiple ? 'NUMBERS or text ›' : 'NUMBER or text ›') : '›')).trim();
+      if (!answer) { this.add('cancelled', `${question.header}: dismissed`, 'muted'); return undefined; }
+      answers.push({ header: question.header, answer: parseQuestionAnswer(answer, question) });
+    }
+    return answers;
   }
 
   readInput(label = '›'): Promise<string> {

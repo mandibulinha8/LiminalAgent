@@ -1,4 +1,4 @@
-import type { AgentEvent, ExecutionPhase, ExecutionRunUsage, Message, MessageAttachment, ModelMode, OrchestrationEvent, ParallelAgentState, ProviderKind, ToolResult, UsageLedger } from '@liminal/shared';
+import type { AgentEvent, ExecutionPhase, ExecutionRunUsage, Message, MessageAttachment, ModelMode, OrchestrationEvent, ParallelAgentState, ProviderKind, QuestionAnswer, ToolResult, UsageLedger } from '@liminal/shared';
 import type { LiminalConfig } from '@liminal/config';
 import type { DesktopSnapshot, SessionSummary, WorkspaceInspection } from './contracts.js';
 
@@ -795,6 +795,42 @@ window.liminal.onEvent((value) => {
       addActivity(approved ? 'Permission allowed' : 'Permission denied', value.request.permission, approved ? 'ok' : 'error');
     };
     approval.querySelector('.approve')?.addEventListener('click', () => decide(true)); approval.querySelector('.deny')?.addEventListener('click', () => decide(false));
+  }
+  if (value.type === 'question') {
+    // T1: structured questions — option buttons (single or multiple) plus free text.
+    approval.classList.remove('plan-confirmation');
+    approval.hidden = false;
+    approval.innerHTML = `<strong>${value.questions.length > 1 ? `${value.questions.length} questions from Liminal` : 'A question from Liminal'}</strong>`
+      + value.questions.map((question, index) => `<div class="question-block" data-question="${index}"><p><b>${escapeHtml(question.header)}</b> — ${escapeHtml(question.prompt)}</p>${question.options?.length ? `<div class="question-options">${question.options.map((option, optionIndex) => `<button type="button" class="question-option" data-option="${optionIndex}"${question.multiple ? ' data-multiple' : ''}><span>${escapeHtml(option.label)}</span>${option.description ? `<small>${escapeHtml(option.description)}</small>` : ''}</button>`).join('')}</div>` : ''}<input type="text" class="question-free" placeholder="Or type an answer…" /></div>`).join('')
+      + `<div class="approval-actions"><button class="approve">Submit</button><button class="deny">Dismiss</button></div>`;
+    const finish = (answers: QuestionAnswer[] | undefined, activity: string): void => {
+      approval.hidden = true; approval.innerHTML = '';
+      void window.liminal.resolveQuestion(value.id, answers)
+        .then(() => addActivity('Question', activity, 'ok'))
+        .catch((error) => addActivity('Question failed', String(error), 'error'));
+    };
+    approval.querySelectorAll<HTMLButtonElement>('.question-option').forEach((button) => {
+      button.addEventListener('click', () => {
+        const block = button.closest<HTMLElement>('[data-question]');
+        if (!block) return;
+        if (button.dataset.multiple !== undefined) { button.classList.toggle('selected'); return; }
+        block.querySelectorAll('.question-option').forEach((other) => other.classList.remove('selected'));
+        button.classList.add('selected');
+      });
+    });
+    approval.querySelector('.approve')?.addEventListener('click', () => {
+      const answers: QuestionAnswer[] = value.questions.map((question, index) => {
+        const block = approval.querySelector(`[data-question="${index}"]`);
+        const free = block?.querySelector<HTMLInputElement>('.question-free')?.value.trim() ?? '';
+        const selected = [...(block?.querySelectorAll<HTMLButtonElement>('.question-option.selected') ?? [])]
+          .map((button) => question.options?.[Number(button.dataset.option)]?.label)
+          .filter((label): label is string => label !== undefined);
+        const parts = selected.length ? [selected.join(', '), free].filter(Boolean) : [free];
+        return { header: question.header, answer: parts.join('; ') };
+      });
+      finish(answers, answers.map((answer) => `${answer.header}: ${answer.answer || '(no answer)'}`).join('\n'));
+    });
+    approval.querySelector('.deny')?.addEventListener('click', () => finish(undefined, 'dismissed'));
   }
 });
 

@@ -5,9 +5,9 @@ import { stdin, stdout } from 'node:process';
 import { Command } from 'commander';
 import pino from 'pino';
 import { loadConfig } from '@liminal/config';
-import { AgentEngine, AgentRegistry, BackgroundProcessManager, CommandRegistry, createDefaultTools, createMcpTools, createPatchTool, createSkillTool, mapCommandModel, McpManager, RememberingApprovalHandler, renderCommand, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
+import { AgentEngine, AgentRegistry, BackgroundProcessManager, CommandRegistry, createDefaultTools, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, mapCommandModel, McpManager, parseQuestionAnswer, RememberingApprovalHandler, renderCommand, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
 import { CodexCliProvider, LocalOpenAIProvider } from '@liminal/providers';
-import type { AgentEvent, ApprovalHandler, ApprovalRequest, ModelMode, ProviderKind, Session } from '@liminal/shared';
+import type { AgentEvent, ApprovalHandler, ApprovalRequest, ModelMode, ProviderKind, QuestionAnswer, QuestionHandler, QuestionSpec, Session } from '@liminal/shared';
 import { createId, nowIso } from '@liminal/shared';
 import { NativeTui, shouldUseTui } from './tui.js';
 
@@ -62,6 +62,24 @@ class TerminalApprovals implements ApprovalHandler {
   }
 }
 
+/** T1: numbered structured questions on the terminal; piped stdin answers, EOF dismisses. */
+class TerminalQuestions implements QuestionHandler {
+  async ask(questions: QuestionSpec[]): Promise<QuestionAnswer[] | undefined> {
+    const answers: QuestionAnswer[] = [];
+    for (const question of questions) {
+      stdout.write(`\n? ${question.header} — ${question.prompt}\n`);
+      if (question.options?.length) {
+        for (const [index, option] of question.options.entries()) stdout.write(`  ${index + 1}) ${option.label}${option.description ? ` — ${option.description}` : ''}\n`);
+        stdout.write(question.multiple ? '  Numbers (comma-separated) or free text: ' : '  Number or free text: ');
+      } else stdout.write('  Answer: ');
+      const answer = (await terminalQueue.next())?.trim() ?? '';
+      if (!answer) return undefined;
+      answers.push({ header: question.header, answer: parseQuestionAnswer(answer, question) });
+    }
+    return answers;
+  }
+}
+
 const approvalPrompt = tui ?? new TerminalApprovals(Boolean(options.yes));
 const approvals = new RememberingApprovalHandler(approvalPrompt);
 const sessionDirectory = path.resolve(workspace, config.sessions.directory);
@@ -96,7 +114,9 @@ const background = new BackgroundProcessManager({
 });
 // Avoid orphaned background processes when the CLI exits.
 process.once('exit', () => background.cancelAll());
-const tools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, background), createPatchTool(config.context.maxToolOutputCharacters), ...(skills.size || mcpManager.skills().length ? [createSkillTool(skills, { manager: mcpManager })] : []), ...mcpTools], levels, approvals);
+// T1: the question tool is interaction, not access — no permission category.
+const questions: QuestionHandler = tui ?? new TerminalQuestions();
+const tools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, background), createPatchTool(config.context.maxToolOutputCharacters), createQuestionTool(questions), ...(skills.size || mcpManager.skills().length ? [createSkillTool(skills, { manager: mcpManager })] : []), ...mcpTools], levels, approvals);
 // Agent profiles (OpenCode-compatible): built-ins, ~/.config/opencode/agents,
 // .opencode/agents, and config entries. The --agent flag must name a real agent.
 const agents = await AgentRegistry.discover(workspace, config.agents);

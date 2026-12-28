@@ -2,7 +2,7 @@ import { mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } f
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { z } from 'zod';
-import type { ApprovalHandler, PermissionKind, PermissionLevel, ToolContext, ToolDefinition, ToolResult, ToolSpec } from '@liminal/shared';
+import type { ApprovalHandler, PermissionKind, PermissionLevel, QuestionHandler, QuestionSpec, ToolContext, ToolDefinition, ToolResult, ToolSpec } from '@liminal/shared';
 import type { McpManager } from './mcp.js';
 import type { SkillCatalog } from './skills.js';
 import type { BackgroundProcessManager } from './background.js';
@@ -286,6 +286,55 @@ export const createPatchTool = (maxOutput = MAX_DEFAULT): ToolSpec => ({
   },
 });
 
+/** T1: structured question input. Options are suggestions; free text is always accepted. */
+const questionInput = z.object({
+  questions: z.array(z.object({
+    header: z.string().min(1).max(30).describe('Short label for the question (max 30 characters).'),
+    prompt: z.string().min(1).describe('The question to ask the user.'),
+    options: z.array(z.object({
+      label: z.string().min(1)
+        .refine((value) => { const words = value.trim().split(/\s+/); return words.length <= 5 && words[0] !== ''; }, { message: 'Option labels must be 1-5 words' })
+        .describe('Option label of 1-5 words.'),
+      description: z.string().min(1).optional(),
+    })).min(1).optional().describe('Suggested answers. The user can always type a free-text answer instead.'),
+    multiple: z.boolean().optional().describe('Allow selecting more than one option.'),
+  })).min(1).max(4).describe('One to four questions.'),
+});
+
+/** Maps a raw terminal answer to the question's answer: numbers select options, anything else is free text. */
+export const parseQuestionAnswer = (raw: string, question: QuestionSpec): string => {
+  const text = raw.trim();
+  if (!question.options?.length || !text) return text;
+  const options = question.options;
+  const tokens = question.multiple ? text.split(/[,;\s]+/).filter(Boolean) : [text];
+  const indexes = tokens.map((token) => /^\d+$/.test(token) ? Number.parseInt(token, 10) - 1 : Number.NaN);
+  if (indexes.every((index) => Number.isInteger(index) && index >= 0 && index < options.length)) {
+    return indexes.map((index) => options[index]!.label).join(', ');
+  }
+  return text;
+};
+
+export const createQuestionTool = (handler: QuestionHandler, maxOutput = MAX_DEFAULT): ToolSpec => ({
+  definition: {
+    name: 'question',
+    description: 'Ask the user structured questions (one to four). Each question has a short header (max 30 characters), a prompt, optional 1-5-word options with descriptions, and optional multiple selection; a free-text answer is always accepted. Use it when a genuine decision blocks progress instead of guessing. Dismissing the question cancels it.',
+    inputSchema: schema(questionInput),
+  },
+  interaction: true,
+  timeoutMs: 600_000,
+  execute: async (input) => {
+    try {
+      const data = questionInput.parse(input);
+      const answers = await handler.ask(data.questions);
+      if (answers === undefined) return { ok: false, output: 'User dismissed the question.', truncated: false, errorKind: 'cancelled' };
+      const lines = data.questions.map((question, index) => `${question.header}: ${answers[index]?.answer?.trim() || '(no answer)'}`);
+      return success(lines.join('\n'), maxOutput);
+    } catch (error) {
+      return failure(error, error instanceof z.ZodError ? 'validation' : 'execution');
+    }
+  },
+});
+
 export class ToolRegistry {
   private readonly tools = new Map<string, ToolSpec>();
   private readonly aliases: Record<string, string> = { read_file: 'read', write_file: 'write', edit_file: 'edit', list_directory: 'list', search_files: 'glob', search_content: 'grep', run_command: 'shell' };
@@ -308,12 +357,15 @@ export class ToolRegistry {
     const tool = this.tools.get(resolved);
     if (!tool) return failure(`Unknown tool: ${name}`, 'validation');
     if (allowed && !allowed.has(resolved)) return failure(`Tool ${name} is not available to the active agent`, 'permission');
-    const level = this.levels[tool.permission];
-    if (level === 'deny') return failure(`${tool.permission} permission is denied`, 'permission');
-    if (level === 'ask' && !this.approvals.isApproved?.(tool.permission)) {
-      const request = { tool: name, permission: tool.permission, input, reason: `${name} requires ${tool.permission} permission` };
-      onApproval?.(request);
-      if (!(await this.approvals.approve(request))) return failure('User denied permission', 'permission');
+    // Interaction tools (question) carry no permission category and always run.
+    if (tool.permission !== undefined) {
+      const level = this.levels[tool.permission];
+      if (level === 'deny') return failure(`${tool.permission} permission is denied`, 'permission');
+      if (level === 'ask' && !this.approvals.isApproved?.(tool.permission)) {
+        const request = { tool: name, permission: tool.permission, input, reason: `${name} requires ${tool.permission} permission` };
+        onApproval?.(request);
+        if (!(await this.approvals.approve(request))) return failure('User denied permission', 'permission');
+      }
     }
     return tool.execute(input, { ...context, timeoutMs: tool.timeoutMs });
   }

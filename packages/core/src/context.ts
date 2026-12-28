@@ -10,6 +10,7 @@ Keep changes scoped to the user's objective. Prefer minimal, targeted edits over
 After edits, run relevant verification.
 
 Call tools using the supplied function interface.
+When a genuine decision blocks progress and the options are unclear, use the question tool to ask the user instead of guessing; it accepts structured options and free-text answers.
 When the task is complete, return a concise summary and verification results.
 
 If blocked by an environmental dependency, explain it clearly; do not retry indefinitely.`;

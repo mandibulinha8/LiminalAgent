@@ -1,4 +1,4 @@
-import type { AgentEvent, ApprovalRequest, ExecutionPhase, ModelMode, OrchestrationEvent, OrchestrationPlan, PermissionKind, QueuedRun, Session } from '@liminal/shared';
+import type { AgentEvent, ApprovalRequest, ExecutionPhase, ModelMode, OrchestrationEvent, OrchestrationPlan, PermissionKind, QueuedRun, QuestionSpec, Session } from '@liminal/shared';
 import type { LiminalConfig } from '@liminal/config';
 import type { LocalContextInspection } from '@liminal/providers';
 import type { McpServerStatus, AgentDefinition, BackgroundFinishNotification } from '@liminal/core';
@@ -8,6 +8,7 @@ export type DesktopEvent =
   | { type: 'agent'; event: AgentEvent }
   | { type: 'orchestration'; event: OrchestrationEvent }
   | { type: 'approval'; id: string; request: ApprovalRequest }
+  | { type: 'question'; id: string; questions: QuestionSpec[] }
   | { type: 'run-plan'; id: string; phases: ExecutionPhase[]; reason: string }
   | { type: 'orchestration-plan'; id: string; plan: OrchestrationPlan; reason: string }
   | { type: 'subagent-retry'; id: string; taskId: string; title: string; error: string }

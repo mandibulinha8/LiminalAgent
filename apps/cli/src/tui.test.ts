@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { EventEmitter } from 'node:events';
 import type { ReadStream, WriteStream } from 'node:tty';
 import { emptyUsageLedger } from '@liminal/shared';
+import type { QuestionSpec } from '@liminal/shared';
 import { boundOperational, NativeTui, renderFrame, shouldUseTui, timelineLineCount, type FrameState } from './tui.js';
 
 const base = (): FrameState => ({ mode: 'auto', provider: 'local', workspace: '/work/liminal', session: '123456789', timeline: [], input: '', inputLabel: '›', scrollOffset: 0, running: false, thinking: undefined });
@@ -174,5 +175,27 @@ describe('native TUI frame', () => {
     } finally {
       if (previous === undefined) delete process.env['NO_COLOR']; else process.env['NO_COLOR'] = previous;
     }
+  });
+
+  it('asks structured questions in the timeline and dismisses on empty input', async () => {
+    class FakeInput extends EventEmitter { isTTY = true; setRawMode() {} resume() {} }
+    class FakeOutput extends EventEmitter { isTTY = true; columns = 60; rows = 10; write() { return true; } }
+    const input = new FakeInput();
+    const tui = new NativeTui(input as unknown as ReadStream, new FakeOutput() as unknown as WriteStream, '/work', 'auto');
+    tui.start();
+    const questions: QuestionSpec[] = [{ header: 'Scope', prompt: 'Full or partial?', options: [{ label: 'Full scope' }, { label: 'Partial scope' }] }];
+
+    const answered = tui.ask(questions);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(tui.snapshot().timeline.some((item) => item.tag === 'question' && item.text.includes('Full or partial?'))).toBe(true);
+    input.emit('keypress', '2', { name: '2' }); input.emit('keypress', '\r', { name: 'return' });
+    await expect(answered).resolves.toEqual([{ header: 'Scope', answer: 'Partial scope' }]);
+
+    const dismissed = tui.ask(questions);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    input.emit('keypress', '\r', { name: 'return' });
+    await expect(dismissed).resolves.toBeUndefined();
+    expect(tui.snapshot().timeline.at(-1)?.tag).toBe('cancelled');
+    tui.stop();
   });
 });

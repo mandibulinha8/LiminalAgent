@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { configSchema, loadConfig, type LiminalConfig } from '@liminal/config';
-import { AgentEngine, AgentRegistry, BackgroundProcessManager, createDefaultTools, createMcpTools, createPatchTool, createSkillTool, McpManager, MultiAgentOrchestrator, RememberingApprovalHandler, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
+import { AgentEngine, AgentRegistry, BackgroundProcessManager, createDefaultTools, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, McpManager, MultiAgentOrchestrator, RememberingApprovalHandler, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
 import { CodexCliProvider, LocalOpenAIProvider, type LocalContextInspection } from '@liminal/providers';
-import type { AgentEvent, ApprovalHandler, ApprovalRequest, ExecutionParticipantUsage, ExecutionRunUsage, MessageAttachment, ModelMode, OrchestrationEvent, OrchestrationPlan, ProviderKind, QueuedRun, Session, ToolSpec, Usage, UsageLedger } from '@liminal/shared';
+import type { AgentEvent, ApprovalHandler, ApprovalRequest, ExecutionParticipantUsage, ExecutionRunUsage, MessageAttachment, ModelMode, OrchestrationEvent, OrchestrationPlan, ProviderKind, QueuedRun, QuestionAnswer, QuestionHandler, QuestionSpec, Session, ToolSpec, Usage, UsageLedger } from '@liminal/shared';
 import type { DesktopEvent, DesktopSnapshot } from './contracts.js';
 import { needsModelPlan } from './planning.js';
 
@@ -31,6 +31,7 @@ let drainQueueAfterRun = true;
 let knownWorkspaces: string[] = [];
 let localInspection: LocalContextInspection = { ok: false, detail: 'Not checked yet' };
 const pendingApprovals = new Map<string, (approved: boolean) => void>();
+const pendingQuestions = new Map<string, (answers: QuestionAnswer[] | undefined) => void>();
 const pendingOrchestrationPlans = new Map<string, { plan: OrchestrationPlan; resolve: (plan?: OrchestrationPlan) => void }>();
 const pendingSubagentRetries = new Map<string, (retry: boolean) => void>();
 
@@ -210,6 +211,9 @@ const backgroundManager = new BackgroundProcessManager({
 const denyPendingApprovals = (): void => {
   for (const resolve of pendingApprovals.values()) resolve(false);
   pendingApprovals.clear();
+  // T1: dismissed questions cancel the run's pending interaction.
+  for (const resolve of pendingQuestions.values()) resolve(undefined);
+  pendingQuestions.clear();
 };
 const cancelPendingRunPlans = (): void => {
   for (const pending of pendingOrchestrationPlans.values()) pending.resolve(undefined);
@@ -233,6 +237,15 @@ class DesktopApprovals implements ApprovalHandler {
     const id = randomUUID();
     send({ type: 'approval', id, request });
     return new Promise((resolve) => pendingApprovals.set(id, resolve));
+  }
+}
+
+/** T1: structured questions rendered by the renderer; undefined answers mean dismissed. */
+class DesktopQuestions implements QuestionHandler {
+  ask(questions: QuestionSpec[]): Promise<QuestionAnswer[] | undefined> {
+    const id = randomUUID();
+    send({ type: 'question', id, questions });
+    return new Promise((resolve) => pendingQuestions.set(id, resolve));
   }
 }
 
@@ -274,7 +287,7 @@ const initialize = async (nextWorkspace: string, selected = true): Promise<void>
   await mcpManager?.disconnect().catch(() => undefined);
   mcpManager = await McpManager.connect(config.mcp, { maxOutputCharacters: config.context.maxToolOutputCharacters, approvals });
   mcpTools = config.permissions.mcp === 'deny' ? [] : createMcpTools(mcpManager);
-  runtimeTools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, backgroundManager), createPatchTool(config.context.maxToolOutputCharacters), ...(skillCatalog.size || mcpManager.skills().length ? [createSkillTool(skillCatalog, { manager: mcpManager })] : []), ...mcpTools], {
+  runtimeTools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, backgroundManager), createPatchTool(config.context.maxToolOutputCharacters), createQuestionTool(new DesktopQuestions()), ...(skillCatalog.size || mcpManager.skills().length ? [createSkillTool(skillCatalog, { manager: mcpManager })] : []), ...mcpTools], {
     read: config.permissions.read,
     write: config.permissions.fileEdits,
     shell: config.permissions.shell,
@@ -537,6 +550,13 @@ ipcMain.handle('liminal:approval-resolve', (_event, value: unknown) => {
   if (typeof parsed?.id !== 'string' || typeof parsed.approved !== 'boolean') throw new Error('Invalid approval decision');
   pendingApprovals.get(parsed.id)?.(parsed.approved);
   pendingApprovals.delete(parsed.id);
+});
+ipcMain.handle('liminal:question-resolve', (_event, value: unknown) => {
+  const parsed = value as { id?: unknown; answers?: unknown };
+  if (typeof parsed?.id !== 'string') throw new Error('Invalid question decision');
+  const answers = Array.isArray(parsed.answers) ? parsed.answers as QuestionAnswer[] : undefined;
+  pendingQuestions.get(parsed.id)?.(answers);
+  pendingQuestions.delete(parsed.id);
 });
 ipcMain.handle('liminal:orchestration-plan-resolve', (_event, value: unknown) => {
   const parsed = value as { id?: unknown; providers?: unknown };
