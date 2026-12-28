@@ -55,6 +55,7 @@ export interface FrameState {
   provider: 'local' | 'cloud' | undefined;
   workspace: string;
   session: string | undefined;
+  agent?: string;
   timeline: TimelineItem[];
   input: string;
   inputLabel: string;
@@ -91,7 +92,7 @@ export function renderFrame(state: FrameState, columns: number, rows: number, co
   const requests = state.usage ? `L${state.usage.localRequests}/C${state.usage.cloudRequests}` : 'L0/C0';
   const tokens = `tokens L:${formatNumber(localTokens)} C:${formatNumber(cloudTokens)}`;
   const session = width >= 100 && state.session ? ` · session ${state.session.slice(0, 8)}` : '';
-  const statusText = fitFields([state.running ? 'RUNNING' : 'READY', requests, context, tokens, 'cost not reported', ...(session ? [session.slice(3)] : [])], width);
+  const statusText = fitFields([state.running ? 'RUNNING' : 'READY', requests, context, tokens, 'cost not reported', ...(state.agent ? [`agent ${state.agent}`] : []), ...(session ? [session.slice(3)] : [])], width);
   const status = color(statusText, state.running ? 'warning' : 'muted', colorsEnabled);
   const helpText = width < 12 ? '/help'.slice(0, width) : width < 16 ? '^C /help'.slice(0, width) : width < 24 ? '^C cancel /help'.slice(0, width) : fitFields(['Ctrl+C cancel', '/help', 'PgUp/PgDn scroll', '↑/↓ history'], width);
   const help = color(helpText, 'muted', colorsEnabled);
@@ -155,6 +156,7 @@ export class NativeTui implements ApprovalHandler {
   setMode(mode: ModelMode): void { this.state.mode = mode; this.scheduleRender(); }
   snapshot(): FrameState { return structuredClone(this.state); }
   setSession(id: string | undefined): void { this.state.session = id; this.scheduleRender(); }
+  setAgent(agent: string | undefined): void { if (agent) this.state.agent = agent; else delete this.state.agent; this.scheduleRender(); }
   setAbortController(controller: AbortController | undefined): void {
     this.activeAbort = controller; this.state.running = Boolean(controller);
     if (!controller) { this.acceptingReasoning = false; this.clearThinking(); }
@@ -188,6 +190,9 @@ export class NativeTui implements ApprovalHandler {
       case 'context-status': this.state.context = event; this.acceptingReasoning = true; this.clearThinking(); break;
       case 'usage-updated': this.state.usage = event.usage; break;
       case 'verification': this.add(event.ok ? 'verified' : 'verify', event.message, event.ok ? 'success' : 'error'); break;
+      case 'subagent-started': this.add('subagent', `${event.agent} started in session ${event.sessionID.slice(0, 8)}${event.description ? ` — ${event.description}` : ''}`, 'warning'); break;
+      case 'subagent-update': this.add(event.status === 'failed' ? 'error' : 'subagent', `${event.agent}: ${event.message}`, event.status === 'failed' ? 'error' : event.status === 'completed' ? 'success' : 'muted'); break;
+      case 'formatted': this.add('format', `${event.path} — ${event.command} ${event.ok ? 'formatted' : `failed: ${event.error ?? ''}`}`, event.ok ? 'muted' : 'error'); break;
       case 'error': this.acceptingReasoning = false; this.clearThinking(); this.add('error', event.message, 'error'); break;
       case 'run-finished': this.state.session = event.sessionId; this.state.provider = event.provider; this.acceptingReasoning = false; this.clearThinking(); break;
     }
