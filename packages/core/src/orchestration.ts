@@ -1,14 +1,19 @@
 import { createHash } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import type { LiminalConfig } from '@liminal/config';
-import type { AgentEvent, ApprovalHandler, Message, ModelProvider, OrchestrationEvent, OrchestrationPlan, ParallelAgentState, Session, SharedWorkContract, SubagentReport, SubagentTask, ToolSpec, Usage } from '@liminal/shared';
+import type { AgentEvent, ApprovalHandler, Message, MessageAttachment, ModelProvider, OrchestrationEvent, OrchestrationPlan, ParallelAgentState, Session, SharedWorkContract, SubagentReport, SubagentTask, ToolSpec, Usage } from '@liminal/shared';
 import { createId, nowIso } from '@liminal/shared';
 import { AgentEngine } from './agent.js';
+import type { AgentRegistry } from './agents.js';
 import { SessionStore } from './session.js';
-import { createDefaultTools, ToolRegistry } from './tools.js';
+import { createDefaultTools, createPatchTool, createSkillTool, ToolRegistry } from './tools.js';
+import type { SkillCatalog } from './skills.js';
+import type { McpManager } from './mcp.js';
 
 export interface OrchestratorDependencies {
   config: LiminalConfig;
@@ -18,12 +23,21 @@ export interface OrchestratorDependencies {
   approvals: ApprovalHandler;
   parentSessions: SessionStore;
   detectedLocalSlots?: number;
+  skills?: SkillCatalog;
+  /** MCP manager shared with child agents (skills + tools). */
+  mcpManager?: McpManager;
+  /** MCP tools shared with child agents (same instances; calls are routed by the manager). */
+  mcpTools?: ToolSpec[];
+  /** Agent registry; when present, orchestrated workers may delegate via the subagent tool. */
+  agents?: AgentRegistry;
   retryFailedTask?: (task: SubagentTask, report: SubagentReport) => Promise<boolean>;
   onEvent?: (event: OrchestrationEvent) => void;
 }
 
 type Snapshot = Map<string, string>;
+type IsolatedWorkspace = { root: string; workspace: string; kind: 'worktree' | 'copy'; cleanup: () => Promise<void> };
 const ignoredRoots = new Set(['.git', '.liminal', 'node_modules']);
+const execFileAsync = promisify(execFile);
 const slash = (value: string): string => value.split(path.sep).join('/');
 const normalizeOwnedPath = (value: string): string => {
   const normalized = slash(path.normalize(value.trim())).replace(/^\.\//, '').replace(/\/$/, '');
@@ -71,6 +85,100 @@ const snapshot = async (root: string): Promise<Snapshot> => {
 const changedPaths = (before: Snapshot, after: Snapshot): string[] => [...new Set([...before.keys(), ...after.keys()])]
   .filter((relative) => before.get(relative) !== after.get(relative)).sort();
 
+const gitOutput = async (cwd: string, args: string[]): Promise<string> => (await execFileAsync('git', ['-C', cwd, ...args], { windowsHide: true, maxBuffer: 10 * 1024 * 1024 })).stdout.trim();
+const copyWorkspaceState = async (sourceRoot: string, targetRoot: string): Promise<void> => {
+  await mkdir(targetRoot, { recursive: true });
+  const sourceFiles = new Set(await walk(sourceRoot));
+  for (const relative of await walk(targetRoot)) if (!sourceFiles.has(relative)) await unlink(path.join(targetRoot, relative));
+  for (const relative of sourceFiles) {
+    const source = path.join(sourceRoot, relative); const target = path.join(targetRoot, relative);
+    await mkdir(path.dirname(target), { recursive: true }); await cp(source, target);
+  }
+};
+const linkDependencyTrees = async (sourceRoot: string, targetRoot: string): Promise<void> => {
+  const visit = async (source: string, relative = ''): Promise<void> => {
+    for (const entry of await readdir(source, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name === '.git' || entry.name === '.liminal') continue;
+      const nextRelative = path.join(relative, entry.name); const sourcePath = path.join(source, entry.name);
+      if (entry.name === 'node_modules') {
+        const target = path.join(targetRoot, nextRelative); await mkdir(path.dirname(target), { recursive: true });
+        await symlink(sourcePath, target, process.platform === 'win32' ? 'junction' : 'dir').catch(() => undefined);
+      } else await visit(sourcePath, nextRelative);
+    }
+  };
+  await visit(sourceRoot);
+};
+const processIsAlive = (pid: number): boolean => {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
+};
+const cleanupStaleWorktrees = async (gitRoot: string, repositoryCache: string): Promise<void> => {
+  const visit = async (directory: string): Promise<void> => {
+    let entries; try { entries = await readdir(directory, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const candidate = path.join(directory, entry.name);
+      if (entry.isDirectory()) { await visit(candidate); continue; }
+      if (!entry.isFile() || !entry.name.endsWith('.owner.json')) continue;
+      try {
+        const marker = JSON.parse(await readFile(candidate, 'utf8')) as { pid?: unknown; worktree?: unknown };
+        if (typeof marker.pid !== 'number' || typeof marker.worktree !== 'string' || processIsAlive(marker.pid)) continue;
+        const worktree = path.resolve(marker.worktree); const cache = path.resolve(repositoryCache);
+        if (worktree !== cache && !worktree.startsWith(`${cache}${path.sep}`)) continue;
+        await gitOutput(gitRoot, ['worktree', 'remove', '--force', worktree]).catch(() => undefined);
+        await rm(worktree, { recursive: true, force: true }).catch(() => undefined);
+        await rm(candidate, { force: true }).catch(() => undefined);
+      } catch { /* malformed markers are left untouched rather than risking an unrelated path */ }
+    }
+  };
+  await visit(repositoryCache); await gitOutput(gitRoot, ['worktree', 'prune']).catch(() => undefined);
+};
+const createIsolatedWorkspace = async (plan: OrchestrationPlan, task: SubagentTask, workspace: string): Promise<IsolatedWorkspace> => {
+  try {
+    const gitRoot = path.resolve(await gitOutput(workspace, ['rev-parse', '--show-toplevel']));
+    await gitOutput(gitRoot, ['rev-parse', '--verify', 'HEAD']);
+    const selectedRelative = path.relative(gitRoot, path.resolve(workspace));
+    if (selectedRelative.startsWith('..') || path.isAbsolute(selectedRelative)) throw new Error('Selected workspace is outside the Git root');
+    const cacheRoot = process.env['LIMINAL_WORKTREE_ROOT']
+      ?? (process.platform === 'win32' && process.env['LOCALAPPDATA'] ? path.join(process.env['LOCALAPPDATA'], 'Liminal', 'worktrees') : path.join(tmpdir(), 'liminal-worktrees'));
+    const repositoryKey = `${path.basename(gitRoot)}-${createHash('sha256').update(gitRoot.toLowerCase()).digest('hex').slice(0, 12)}`;
+    const repositoryCache = path.join(cacheRoot, repositoryKey);
+    await cleanupStaleWorktrees(gitRoot, repositoryCache);
+    const runRoot = path.join(repositoryCache, plan.id);
+    await mkdir(runRoot, { recursive: true });
+    const worktreeRoot = path.join(runRoot, `${task.id}-${createId()}`);
+    const ownerMarker = `${worktreeRoot}.owner.json`;
+    await gitOutput(gitRoot, ['worktree', 'add', '--detach', worktreeRoot, 'HEAD']);
+    await writeFile(ownerMarker, JSON.stringify({ pid: process.pid, worktree: worktreeRoot, planId: plan.id, taskId: task.id, createdAt: nowIso() }), 'utf8');
+    const isolatedWorkspace = path.join(worktreeRoot, selectedRelative);
+    try {
+      await copyWorkspaceState(gitRoot, worktreeRoot);
+      await linkDependencyTrees(gitRoot, worktreeRoot);
+    } catch (error) {
+      await gitOutput(gitRoot, ['worktree', 'remove', '--force', worktreeRoot]).catch(() => undefined);
+      await rm(worktreeRoot, { recursive: true, force: true }).catch(() => undefined);
+      await rm(ownerMarker, { force: true }).catch(() => undefined);
+      throw error;
+    }
+    return {
+      root: worktreeRoot, workspace: isolatedWorkspace, kind: 'worktree', cleanup: async () => {
+        await gitOutput(gitRoot, ['worktree', 'remove', '--force', worktreeRoot]).catch(() => undefined);
+        await rm(worktreeRoot, { recursive: true, force: true }).catch(() => undefined);
+        await rm(ownerMarker, { force: true }).catch(() => undefined);
+        await gitOutput(gitRoot, ['worktree', 'prune']).catch(() => undefined);
+      },
+    };
+  } catch {
+    const root = await mkdtemp(path.join(tmpdir(), `liminal-${plan.id.slice(0, 8)}-${task.id}-`));
+    const isolatedWorkspace = path.join(root, 'workspace');
+    await cp(workspace, isolatedWorkspace, { recursive: true, filter: (source) => {
+      const relative = slash(path.relative(workspace, source));
+      return !relative.split('/').some((part) => ignoredRoots.has(part));
+    } });
+    await linkDependencyTrees(workspace, isolatedWorkspace);
+    return { root, workspace: isolatedWorkspace, kind: 'copy', cleanup: async () => { await rm(root, { recursive: true, force: true }).catch(() => undefined); } };
+  }
+};
+
 const validatePlan = (plan: OrchestrationPlan, maximumTasks: number): OrchestrationPlan => {
   if (!plan.tasks.length || plan.tasks.length > maximumTasks) throw new Error(`The orchestration plan must contain 1-${maximumTasks} worker tasks`);
   const ids = new Set(plan.tasks.map((task) => task.id));
@@ -83,6 +191,10 @@ const validatePlan = (plan: OrchestrationPlan, maximumTasks: number): Orchestrat
     for (const dependency of task.dependencies) {
       const linked = plan.contracts.some((contract) => contract.ownerTaskId === dependency && contract.consumers.includes(task.id) && task.contractIds.includes(contract.id));
       if (!linked) throw new Error(`Task ${task.id} depends on ${dependency} without a shared contract`);
+      const detail = task.dependencyDetails?.find((item) => item.taskId === dependency);
+      if (!detail || detail.kind !== 'artifact' || !detail.requiredArtifact?.trim() || detail.reason.trim().length < 12) {
+        throw new Error(`Task ${task.id} must justify dependency ${dependency} with a concrete runtime artifact`);
+      }
     }
   }
   for (let left = 0; left < plan.tasks.length; left++) for (let right = left + 1; right < plan.tasks.length; right++) {
@@ -113,6 +225,11 @@ const parsePlan = (content: string, objective: string, maximumTasks: number): Or
     objective: String(item.objective ?? '').trim().slice(0, 2_000),
     provider: item.provider === 'cloud' ? 'cloud' : 'local',
     dependencies: Array.isArray(item.dependencies) ? item.dependencies.map(String) : [],
+    dependencyDetails: Array.isArray(item.dependencyDetails) ? item.dependencyDetails.map((detail: any) => ({
+      taskId: String(detail.taskId ?? ''), kind: detail.kind === 'artifact' ? 'artifact' as const : 'contract' as const,
+      reason: String(detail.reason ?? '').trim().slice(0, 500),
+      ...(typeof detail.requiredArtifact === 'string' && detail.requiredArtifact.trim() ? { requiredArtifact: detail.requiredArtifact.trim().slice(0, 500) } : {}),
+    })) : [],
     ownedPaths: Array.isArray(item.ownedPaths) ? item.ownedPaths.map(String) : [],
     contractIds: Array.isArray(item.contractIds) ? item.contractIds.map(String) : [],
     steps: Array.isArray(item.steps) ? item.steps.map(String).map((step: string) => step.trim()).filter(Boolean).slice(0, 8) : [],
@@ -146,6 +263,17 @@ const parsePlan = (content: string, objective: string, maximumTasks: number): Or
     });
     task.contractIds.push(id);
   }
+  // A shared API, schema, or behavioral boundary is not an execution-order
+  // dependency. Both workers receive the contract before starting, so keep
+  // them parallel. Only a concrete artifact produced at runtime may block a
+  // worker (for example generated code, a migration output, or measured data).
+  for (const task of tasks) {
+    const blocking = new Set((task.dependencyDetails ?? [])
+      .filter((detail) => detail.kind === 'artifact' && detail.requiredArtifact?.trim() && detail.reason.trim().length >= 12)
+      .map((detail) => detail.taskId));
+    task.dependencies = task.dependencies.filter((dependency) => blocking.has(dependency));
+    task.dependencyDetails = (task.dependencyDetails ?? []).filter((detail) => task.dependencies.includes(detail.taskId));
+  }
   return validatePlan({ id: createId(), objective, tasks, contracts }, maximumTasks);
 };
 
@@ -172,7 +300,7 @@ const renderPlan = (plan: OrchestrationPlan, reports: SubagentReport[] = []): st
   for (const contract of plan.contracts) lines.push(`### ${contract.id}`, '', contract.description, '', `- Owner: \`${contract.ownerTaskId}\``, `- Consumers: ${contract.consumers.map((id) => `\`${id}\``).join(', ') || 'none'}`, `- Acceptance: ${contract.acceptance.join('; ') || 'not specified'}`, '');
   lines.push('## Tasks', '');
   for (const task of plan.tasks) {
-    lines.push(`### ${task.id} — ${task.title}`, '', `- Status: **${task.status}**`, `- Provider: **${task.provider === 'local' ? 'Local · Qwen' : 'Cloud · Codex'}**`, `- Responsibility: ${task.objective}`, `- Dependencies: ${task.dependencies.map((id) => `\`${id}\``).join(', ') || 'none'}`, `- Owned paths: ${task.ownedPaths.map((item) => `\`${item}\``).join(', ')}`, `- Contracts: ${task.contractIds.map((id) => `\`${id}\``).join(', ') || 'none'}`, '- Acceptance:', ...task.acceptance.map((item) => `  - ${item}`), '');
+    lines.push(`### ${task.id} — ${task.title}`, '', `- Status: **${task.status}**`, `- Provider: **${task.provider === 'local' ? 'Local · Qwen' : 'Cloud · Codex'}**`, `- Responsibility: ${task.objective}`, `- Dependencies: ${task.dependencies.map((id) => `\`${id}\``).join(', ') || 'none (runs in parallel)'}`, ...((task.dependencyDetails ?? []).map((detail) => `  - Waits for \`${detail.taskId}\`: ${detail.reason} Required artifact: ${detail.requiredArtifact ?? 'not specified'}`)), `- Owned paths: ${task.ownedPaths.map((item) => `\`${item}\``).join(', ')}`, `- Contracts: ${task.contractIds.map((id) => `\`${id}\``).join(', ') || 'none'}`, '- Acceptance:', ...task.acceptance.map((item) => `  - ${item}`), '');
     if (task.steps?.length) lines.push('- Ordered steps:', ...task.steps.map((item, index) => `  ${index + 1}. ${item}`), '');
     const report = reports.find((item) => item.taskId === task.id);
     if (report) {
@@ -190,22 +318,25 @@ export class MultiAgentOrchestrator {
 
   private emit(event: OrchestrationEvent): void { this.deps.onEvent?.(event); }
   private effectiveConcurrency(): number {
-    const configured = Math.min(3, this.deps.config.orchestration.maxLocalAgents);
+    const configured = Math.min(2, this.deps.config.orchestration.maxLocalAgents);
     const detected = this.deps.config.orchestration.autoDetectLocalSlots && this.deps.detectedLocalSlots ? this.deps.detectedLocalSlots : configured;
     return Math.max(1, Math.min(this.deps.config.orchestration.maxSubagents, configured, detected, 2));
   }
 
-  async prepare(objective: string, workspace: string, signal?: AbortSignal): Promise<OrchestrationPlan> {
+  async prepare(objective: string, workspace: string, signal?: AbortSignal, attachments?: MessageAttachment[]): Promise<OrchestrationPlan> {
+    const plannerStarted = Date.now();
+    const plannerUsage: Usage = {};
+    let plannerRequests = 0;
     this.emit({ type: 'planner-started' });
     const inventory = (await walk(workspace)).slice(0, 500);
     const evidence: string[] = [];
     for (const candidate of ['README.md', 'package.json', 'pyproject.toml', 'Cargo.toml']) {
       try { evidence.push(`--- ${candidate} ---\n${(await readFile(path.join(workspace, candidate), 'utf8')).slice(0, 6_000)}`); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
-    const prompt = `Reason carefully about the requested product before producing the definitive flat coding-agent work plan for at most ${this.deps.config.orchestration.maxSubagents} workers. First identify deliverables, architectural components, shared interfaces, dependency direction, verification work, and exact file ownership. Then emit only the final JSON. Split by cohesive components whenever work can be performed independently; do not create a catch-all task named "complete implementation", "implement requested work", or equivalent for a multi-part request. A responsibility is a bounded component, not a restatement of the user's prompt. Every task must contain 3-7 concrete ordered steps describing how that component will be produced and verified. ownedPaths must be explicit relative paths or narrow directory globs and must never overlap. Assign root manifests and configuration files to the worker that needs to change them. Define contracts for every shared boundary. Prefer contracts that let workers proceed independently; add dependencies only when completed output is truly required. Use Cloud only for work that genuinely needs Codex. Return JSON only with this shape: {"contracts":[{"id":"...","description":"...","ownerTaskId":"...","consumers":["..."],"acceptance":["..."]}],"tasks":[{"id":"...","title":"component responsibility","objective":"bounded component outcome","provider":"local|cloud","dependencies":["..."],"ownedPaths":["path/or/narrow/**"],"contractIds":["..."],"steps":["inspect relevant files","implement against contracts","run focused verification"],"acceptance":["..."]}]}. Do not include planning-only or final integration tasks; the orchestrator owns those.\n\nProject files:\n${inventory.join('\n') || '(empty project)'}\n\nProject evidence:\n${evidence.join('\n\n') || '(no standard manifest found)'}\n\nObjective:\n${objective}`;
+    const prompt = `Reason carefully about the requested product before producing the definitive flat coding-agent work plan for at most ${this.deps.config.orchestration.maxSubagents} workers. First identify deliverables, architectural components, shared interfaces, dependency direction, verification work, and exact file ownership. Then emit only the final JSON. Split by cohesive components whenever work can be performed independently; do not create a catch-all task named "complete implementation", "implement requested work", or equivalent for a multi-part request. A responsibility is a bounded component, not a restatement of the user's prompt. Every task must contain 3-7 concrete ordered steps describing how that component will be produced and verified. ownedPaths must be explicit relative paths or narrow directory globs and must never overlap. Assign root manifests and configuration files to the worker that needs to change them. Define contracts for every shared boundary before workers start. Tasks run in parallel by default: an API, schema, type, event, file format, or behavioral interface must be expressed as a contract and MUST NOT create a dependency. Add an execution dependency only if the consumer requires a concrete artifact that must be generated or measured during this run and cannot be fully specified in the shared contract. Every dependency must have a matching dependencyDetails entry with kind "artifact", a precise reason, and requiredArtifact. Never use dependencies merely because one component calls or imports another. Use Cloud only for work that genuinely needs Codex. Return JSON only with this shape: {"contracts":[{"id":"...","description":"...","ownerTaskId":"...","consumers":["..."],"acceptance":["..."]}],"tasks":[{"id":"...","title":"component responsibility","objective":"bounded component outcome","provider":"local|cloud","dependencies":[],"dependencyDetails":[{"taskId":"producer-id","kind":"artifact","reason":"why the contract is insufficient","requiredArtifact":"specific runtime artifact"}],"ownedPaths":["path/or/narrow/**"],"contractIds":["..."],"steps":["inspect relevant files","implement against contracts","run focused verification"],"acceptance":["..."]}]}. Do not include planning-only or final integration tasks; the orchestrator owns those.\n\nProject files:\n${inventory.join('\n') || '(empty project)'}\n\nProject evidence:\n${evidence.join('\n\n') || '(no standard manifest found)'}\n\nObjective:\n${objective}`;
     const messages: Message[] = [
       { id: 'orchestration-system', role: 'system', createdAt: nowIso(), content: 'You design safe parallel work plans. Output valid JSON only and never write implementation code.' },
-      { id: 'orchestration-user', role: 'user', createdAt: nowIso(), content: prompt },
+      { id: 'orchestration-user', role: 'user', createdAt: nowIso(), content: prompt, ...(attachments?.length ? { attachments } : {}) },
     ];
     let plan: OrchestrationPlan | undefined;
     let lastError = '';
@@ -215,6 +346,12 @@ export class MultiAgentOrchestrator {
         result = await (this.deps.planner ?? this.deps.local).generate({ workspace, ...(signal ? { signal } : {}), messages }, (event) => {
           if (event.type === 'reasoning-delta') this.emit({ type: 'planner-reasoning-delta', delta: event.delta });
         });
+        plannerRequests++;
+        if (result.usage?.inputTokens !== undefined) plannerUsage.inputTokens = (plannerUsage.inputTokens ?? 0) + result.usage.inputTokens;
+        if (result.usage?.outputTokens !== undefined) plannerUsage.outputTokens = (plannerUsage.outputTokens ?? 0) + result.usage.outputTokens;
+        if (result.usage?.totalTokens !== undefined) plannerUsage.totalTokens = (plannerUsage.totalTokens ?? 0) + result.usage.totalTokens;
+        if (result.usage?.reasoningTokens !== undefined) plannerUsage.reasoningTokens = (plannerUsage.reasoningTokens ?? 0) + result.usage.reasoningTokens;
+        if (result.usage?.cachedInputTokens !== undefined) plannerUsage.cachedInputTokens = (plannerUsage.cachedInputTokens ?? 0) + result.usage.cachedInputTokens;
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         this.emit({ type: 'planner-failed', reason }); throw error;
@@ -224,14 +361,15 @@ export class MultiAgentOrchestrator {
         lastError = error instanceof Error ? error.message : String(error);
         this.emit({ type: 'planner-retrying', reason: lastError, attempt: attempt + 2 });
         messages.push({ id: createId(), role: 'assistant', content: result.content, createdAt: nowIso() });
-        messages.push({ id: createId(), role: 'user', content: `The plan was rejected: ${lastError}. Reconsider the architecture and return a corrected full JSON plan with between 1 and ${this.deps.config.orchestration.maxSubagents} worker tasks. Each worker must own a bounded component and include 3-7 concrete ordered steps. Do not restate the full request as one generic implementation task. Merge only responsibilities that cannot safely be separated. Preserve non-overlapping ownership and valid contracts.`, createdAt: nowIso() });
+        messages.push({ id: createId(), role: 'user', content: `The plan was rejected: ${lastError}. Reconsider the architecture and return a corrected full JSON plan with between 1 and ${this.deps.config.orchestration.maxSubagents} worker tasks. Maximize useful parallel execution. Convert interface ordering into shared contracts; retain only dependencies requiring a named runtime artifact that a contract cannot specify, with dependencyDetails justification. Each worker must own a bounded component and include 3-7 concrete ordered steps. Do not restate the full request as one generic implementation task. Preserve non-overlapping ownership and valid contracts.`, createdAt: nowIso() });
       }
     }
     plan ??= validatePlan({ id: createId(), objective, contracts: [], tasks: [{ id: 'implementation', title: 'Recovered implementation sequence', objective: `Deliver the requested product after the model plan could not be validated. Planning error: ${lastError}`, provider: 'local', dependencies: [], ownedPaths: ['**'], contractIds: [], steps: recoveredSteps(objective), acceptance: ['Complete every requirement in the original objective', 'Run relevant verification and report remaining issues'], status: 'pending' }] }, this.deps.config.orchestration.maxSubagents);
     if (this.deps.config.model.mode === 'local' || !this.deps.config.model.cloud.enabled || this.deps.config.permissions.cloud === 'deny') {
       for (const task of plan.tasks) task.provider = 'local';
     }
-    this.emit({ type: 'planner-finished', tasks: plan.tasks.length });
+    if (attachments?.length) plan.attachments = attachments;
+    this.emit({ type: 'planner-finished', tasks: plan.tasks.length, usage: plannerUsage, durationMs: Date.now() - plannerStarted, requests: plannerRequests });
     return plan;
   }
 
@@ -240,30 +378,26 @@ export class MultiAgentOrchestrator {
   }
 
   private async runTask(plan: OrchestrationPlan, task: SubagentTask, workspace: string, planText: string, signal?: AbortSignal, repairContext?: string): Promise<SubagentReport> {
-    const stage = await mkdtemp(path.join(tmpdir(), `liminal-${plan.id.slice(0, 8)}-${task.id}-`));
-    const stageWorkspace = path.join(stage, 'workspace');
+    const isolated = await createIsolatedWorkspace(plan, task, workspace);
+    const stageWorkspace = isolated.workspace;
     try {
-      await cp(workspace, stageWorkspace, { recursive: true, filter: (source) => {
-        const relative = slash(path.relative(workspace, source));
-        return !relative.split('/').some((part) => ignoredRoots.has(part));
-      } });
       await mkdir(path.join(stageWorkspace, '.liminal-plan'), { recursive: true });
       await writeFile(path.join(stageWorkspace, '.liminal-plan', 'tasks.md'), planText, 'utf8');
       const before = await snapshot(stageWorkspace);
       const childSessions = new SessionStore(path.join(workspace, '.liminal', 'runs', plan.id, 'sessions', task.id));
-      const childTools = new ToolRegistry(createDefaultTools(this.deps.config.context.maxToolOutputCharacters), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: this.deps.config.permissions.cloud }, this.deps.approvals);
-      const engine = new AgentEngine({ config: this.deps.config, local: this.deps.local, cloud: this.deps.cloud, tools: childTools, sessions: childSessions, approvals: this.deps.approvals, onEvent: (event: AgentEvent) => {
+      const childTools = new ToolRegistry([...createDefaultTools(this.deps.config.context.maxToolOutputCharacters), createPatchTool(this.deps.config.context.maxToolOutputCharacters), ...(this.deps.skills && (this.deps.skills.size || this.deps.mcpManager) ? [createSkillTool(this.deps.skills, this.deps.mcpManager ? { manager: this.deps.mcpManager } : undefined)] : []), ...(this.deps.mcpTools ?? [])], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: this.deps.config.permissions.cloud, mcp: this.deps.config.permissions.mcp }, this.deps.approvals);
+      const engine = new AgentEngine({ config: this.deps.config, local: this.deps.local, cloud: this.deps.cloud, tools: childTools, sessions: childSessions, approvals: this.deps.approvals, ...(this.deps.agents ? { agents: this.deps.agents } : {}), ...(this.deps.skills ? { skills: this.deps.skills } : {}), ...(this.deps.mcpManager ? { mcp: this.deps.mcpManager } : {}), onEvent: (event: AgentEvent) => {
         this.emit({ type: 'parallel-agent-event', runId: plan.id, agentId: `agent-${task.id}`, taskId: task.id, event });
         if (event.type === 'usage-updated') this.emit({ type: 'parallel-agent-updated', runId: plan.id, agent: this.agentState(task, 'running', task.provider === 'local' ? event.usage.localTokens : event.usage.cloudTokens) });
       } });
-      task.status = 'running'; this.emit({ type: 'parallel-agent-updated', runId: plan.id, agent: this.agentState(task, 'running', {}, 'Working in an isolated workspace') });
+      task.status = 'running'; this.emit({ type: 'parallel-agent-updated', runId: plan.id, agent: this.agentState(task, 'running', {}, isolated.kind === 'worktree' ? 'Working in an isolated Git worktree' : 'Working in an isolated project copy (Git worktree unavailable)') });
       const contracts = plan.contracts.filter((contract) => task.contractIds.includes(contract.id));
       const upstream = task.dependencies.map((id) => plan.tasks.find((item) => item.id === id)).filter(Boolean).map((item) => `${item!.id}: completed`).join('\n');
       const previousId = this.childSessionIds.get(task.id);
       const previous = previousId ? await childSessions.load(previousId).catch(() => undefined) : undefined;
       if (previous) previous.workspace = stageWorkspace;
       const instruction = `You are subagent ${task.id} in a flat orchestration. Work only on this assigned task.\n\nResponsibility: ${task.objective}\nOrdered steps:\n${(task.steps?.length ? task.steps : ['Complete the assigned responsibility and verify it']).map((step, index) => `${index + 1}. ${step}`).join('\n')}\nOwned paths: ${task.ownedPaths.join(', ')}\nAcceptance: ${task.acceptance.join('; ')}\nContracts: ${JSON.stringify(contracts)}\nDependencies: ${upstream || 'none'}\nPlan: .liminal-plan/tasks.md${repairContext ? `\n\nThe orchestrator forwarded these targeted changes for files you own. Apply them only where compatible with your component contract, then verify the result:\n${repairContext}` : ''}\n\nAll read/write/edit/list/glob/grep tool paths must be relative to the active workspace. Never reconstruct or pass Liminal's absolute temporary paths. Do not create verification artifacts outside Owned paths: use an inline shell command when possible, or issue a structured change request to the agent that owns the required test path. Do not edit files outside Owned paths. You may read the rest of the isolated project. Follow the ordered steps, use tools for the real implementation and verification, and report progress through normal agent events. Return a concise completion report with changes, tests, blockers, and contract-change requests.`;
-      const result = await engine.run(instruction, { ...(previous ? { session: previous } : {}), workspace: stageWorkspace, ...(signal ? { signal } : {}), provider: task.provider, task: 'orchestrated-subagent' });
+      const result = await engine.run(instruction, { ...(previous ? { session: previous } : {}), workspace: stageWorkspace, ...(signal ? { signal } : {}), provider: task.provider, task: 'orchestrated-subagent', ...(plan.attachments?.length ? { attachments: plan.attachments } : {}), ...(this.deps.agents ? { subagentCap: this.deps.config.orchestration.maxSubagents } : {}) });
       this.childSessionIds.set(task.id, result.session.id);
       const after = await snapshot(stageWorkspace);
       const changed = changedPaths(before, after).filter((relative) => !relative.startsWith('.liminal-plan/'));
@@ -314,7 +448,7 @@ export class MultiAgentOrchestrator {
       this.emit({ type: 'parallel-agent-updated', runId: plan.id, agent: this.agentState(task, 'failed', {}, detail) });
       return { taskId: task.id, status: 'failed', summary: detail, changedFiles: [], verification: [], blockers: [detail], requests: [] };
     } finally {
-      await rm(stage, { recursive: true, force: true }).catch(() => undefined);
+      await isolated.cleanup();
     }
   }
 
@@ -328,7 +462,7 @@ export class MultiAgentOrchestrator {
     const concurrency = this.effectiveConcurrency();
     this.emit({ type: 'orchestration-planned', runId: plan.id, planPath, tasks: plan.tasks, contracts: plan.contracts, concurrency });
     this.emit({ type: 'parallel-agent-updated', runId: plan.id, agent: { id: 'orchestrator', kind: 'orchestrator', provider: 'local', model: this.deps.config.model.local.model, taskLabel: 'Coordinate plan and integration', status: 'waiting', progress: 'Waiting for workers', usage: {} } });
-    parent.messages.push({ id: createId(), role: 'user', content: objective, createdAt: nowIso() });
+    parent.messages.push({ id: createId(), role: 'user', content: objective, createdAt: nowIso(), ...(plan.attachments?.length ? { attachments: plan.attachments } : {}) });
     await this.deps.parentSessions.save(parent);
     const reports: SubagentReport[] = [];
     while (plan.tasks.some((task) => task.status === 'pending' || task.status === 'ready')) {
@@ -384,16 +518,16 @@ export class MultiAgentOrchestrator {
           : { ok: false, output: report.summary, truncated: false, errorKind: 'execution' };
       },
     };
-    const integrationTools = new ToolRegistry([...createDefaultTools(this.deps.config.context.maxToolOutputCharacters), resumeTool], { read: this.deps.config.permissions.read, write: 'allow', shell: 'allow', git: this.deps.config.permissions.git, cloud: this.deps.config.permissions.cloud }, this.deps.approvals);
-    const integration = new AgentEngine({ config: this.deps.config, local: this.deps.local, cloud: this.deps.cloud, tools: integrationTools, sessions: this.deps.parentSessions, approvals: this.deps.approvals, onEvent: (event) => this.emit({ type: 'parallel-agent-event', runId: plan.id, agentId: 'orchestrator', taskId: 'integration', event }) });
+    const integrationTools = new ToolRegistry([...createDefaultTools(this.deps.config.context.maxToolOutputCharacters), createPatchTool(this.deps.config.context.maxToolOutputCharacters), ...(this.deps.skills && (this.deps.skills.size || this.deps.mcpManager) ? [createSkillTool(this.deps.skills, this.deps.mcpManager ? { manager: this.deps.mcpManager } : undefined)] : []), ...(this.deps.mcpTools ?? []), resumeTool], { read: this.deps.config.permissions.read, write: 'allow', shell: 'allow', git: this.deps.config.permissions.git, cloud: this.deps.config.permissions.cloud, mcp: this.deps.config.permissions.mcp }, this.deps.approvals);
+    const integration = new AgentEngine({ config: this.deps.config, local: this.deps.local, cloud: this.deps.cloud, tools: integrationTools, sessions: this.deps.parentSessions, approvals: this.deps.approvals, ...(this.deps.agents ? { agents: this.deps.agents } : {}), ...(this.deps.skills ? { skills: this.deps.skills } : {}), ...(this.deps.mcpManager ? { mcp: this.deps.mcpManager } : {}), onEvent: (event) => this.emit({ type: 'parallel-agent-event', runId: plan.id, agentId: 'orchestrator', taskId: 'integration', event }) });
     const summary = reports.map((report) => `${report.taskId}: ${report.summary}\nChanged: ${report.changedFiles.join(', ') || 'none'}`).join('\n\n');
-    const result = await integration.run(`Perform final integration for the user's objective. Inspect the merged work, validate all contracts and acceptance criteria from ${slash(path.relative(workspace, planPath))}, run the relevant tests/build, and correct integration defects. Do not redo completed work unless verification exposes a real defect. When a defect belongs to a worker's owned paths or contract, use resume_subagent with that task ID and precise evidence; do not silently rewrite its component yourself.\n\nWorker reports:\n${summary}`, { session: parent, workspace, ...(signal ? { signal } : {}), provider: 'local', recordObjective: false, phase: { label: 'Final integration', instruction: 'Validate contracts, test the combined result, and correct integration defects.' } });
+    const result = await integration.run(`Perform final integration for the user's objective. Inspect the merged work, validate all contracts and acceptance criteria from ${slash(path.relative(workspace, planPath))}, run the relevant tests/build, and correct integration defects. Do not redo completed work unless verification exposes a real defect. When a defect belongs to a worker's owned paths or contract, use resume_subagent with that task ID and precise evidence; do not silently rewrite its component yourself.\n\nWorker reports:\n${summary}`, { session: parent, workspace, ...(signal ? { signal } : {}), provider: 'local', recordObjective: false, phase: { label: 'Final integration', instruction: 'Validate contracts, test the combined result, and correct integration defects.' }, ...(this.deps.agents ? { subagentCap: this.deps.config.orchestration.maxSubagents } : {}) });
     this.emit({ type: 'parallel-agent-updated', runId: plan.id, agent: { id: 'orchestrator', kind: 'orchestrator', provider: 'local', model: this.deps.config.model.local.model, taskLabel: 'Integration complete', status: 'completed', progress: 'Final verification completed', usage: result.session.usage.localTokens } });
     this.emit({ type: 'orchestration-finished', runId: plan.id, reports, result: result.result });
     return { session: result.session, result: result.result, plan, reports };
   }
 
-  async run(objective: string, workspace: string, parent: Session, signal?: AbortSignal): Promise<{ session: Session; result: string; plan: OrchestrationPlan; reports: SubagentReport[] }> {
-    return this.execute(await this.prepare(objective, workspace, signal), workspace, parent, signal);
+  async run(objective: string, workspace: string, parent: Session, signal?: AbortSignal, attachments?: MessageAttachment[]): Promise<{ session: Session; result: string; plan: OrchestrationPlan; reports: SubagentReport[] }> {
+    return this.execute(await this.prepare(objective, workspace, signal, attachments), workspace, parent, signal);
   }
 }

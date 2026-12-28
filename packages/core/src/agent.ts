@@ -1,10 +1,17 @@
 import path from 'node:path';
 import type { LiminalConfig } from '@liminal/config';
-import type { AgentEvent, ApprovalHandler, CloudHandoff, GenerationResult, MemoryEntry, Message, ModelProvider, ProviderKind, Session, ToolResult, Usage } from '@liminal/shared';
+import type { AgentEvent, ApprovalHandler, CloudHandoff, GenerationResult, MemoryEntry, Message, MessageAttachment, ModelProvider, ProviderKind, Session, ToolResult, Usage } from '@liminal/shared';
 import { createId, nowIso } from '@liminal/shared';
+import type { AgentDefinition, AgentRegistry } from './agents.js';
+import { agentToolPolicy, resolveAgentModel } from './agents.js';
 import { buildSharedContext, type SharedContext } from './context.js';
+import { formatFile } from './formatters.js';
+import { InstructionsLoader } from './instructions.js';
+import { renderSkillCatalog, type SkillCatalog } from './skills.js';
+import type { McpManager } from './mcp.js';
 import { RoutingEngine, type RoutingSignal, type RoutingState } from './routing.js';
 import { SessionStore } from './session.js';
+import { SubagentRunner } from './subagents.js';
 import { ToolRegistry } from './tools.js';
 import { isSensitivePath, redactSensitiveText } from './privacy.js';
 
@@ -16,6 +23,14 @@ export interface AgentDependencies {
   sessions: SessionStore;
   approvals: ApprovalHandler;
   onEvent?: (event: AgentEvent) => void;
+  /** Ambient AGENTS.md/CLAUDE.md loader; a default is constructed when omitted. */
+  instructions?: InstructionsLoader;
+  /** Discovered skill catalog; advertised in the system prompt when present. */
+  skills?: SkillCatalog;
+  /** MCP manager; its SEP-2640 skills are advertised alongside the filesystem catalog. */
+  mcp?: McpManager;
+  /** Agent profile registry; enables agent resolution, gating, steps limits, and model overrides. */
+  agents?: AgentRegistry;
 }
 
 const message = (role: Message['role'], content: string, extras?: Partial<Message>): Message => ({ id: createId(), role, content, createdAt: nowIso(), ...extras });
@@ -24,6 +39,8 @@ const addUsage = (target: Usage, usage?: Usage): void => {
   if (usage.inputTokens !== undefined) target.inputTokens = (target.inputTokens ?? 0) + usage.inputTokens;
   if (usage.outputTokens !== undefined) target.outputTokens = (target.outputTokens ?? 0) + usage.outputTokens;
   if (usage.totalTokens !== undefined) target.totalTokens = (target.totalTokens ?? 0) + usage.totalTokens;
+  if (usage.reasoningTokens !== undefined) target.reasoningTokens = (target.reasoningTokens ?? 0) + usage.reasoningTokens;
+  if (usage.cachedInputTokens !== undefined) target.cachedInputTokens = (target.cachedInputTokens ?? 0) + usage.cachedInputTokens;
 };
 const isEnvironmental = (result: ToolResult): boolean => result.errorKind === 'environment' || result.errorKind === 'permission' || result.errorKind === 'cancelled';
 const contextBudgetCharacters = (config: LiminalConfig): number => {
@@ -32,6 +49,13 @@ const contextBudgetCharacters = (config: LiminalConfig): number => {
   return usableTokens * 3;
 };
 class ContextCompactionError extends Error {}
+const containsCompactionToolMarkup = (value: string): boolean => /<\/?tool_call>|<function=|<parameter=|<\/function>|<\/parameter>|(?:^|\n)\s*(?:TOOL_CALLS?|tool_calls?)\s*:/i.test(value);
+const validateCompactionResult = (result: GenerationResult): string => {
+  const summary = result.content.trim();
+  if (!summary) throw new ContextCompactionError('returned an empty context summary');
+  if (result.toolCalls.length || containsCompactionToolMarkup(summary)) throw new ContextCompactionError('returned a tool call instead of a factual summary');
+  return summary;
+};
 const needsExecutionPlan = (objective: string, task: string): boolean => {
   const actions = objective.match(/\b(add|añade|create|crea|change|cambia|fix|corrige|implement|implementa|verify|verifica|refactor|migrate|migra)\b/gi)?.length ?? 0;
   return task === 'complex-implementation' || objective.length >= 160 || actions >= 2 || objective.split(/\r?\n/).filter(Boolean).length >= 3;
@@ -41,28 +65,117 @@ const isCodexQuotaFailure = (detail: string): boolean => /(?:usage|rate|spend|to
 
 export class AgentEngine {
   private readonly router: RoutingEngine;
+  private readonly instructions: InstructionsLoader;
   constructor(private readonly deps: AgentDependencies) {
     this.router = new RoutingEngine(deps.config.model.mode, deps.config.routing);
+    this.instructions = deps.instructions ?? new InstructionsLoader();
   }
   setMode(mode: LiminalConfig['model']['mode']): void { this.router.setMode(mode); }
   getMode(): LiminalConfig['model']['mode'] { return this.router.getMode(); }
 
-  async run(objective: string, options?: { session?: Session; signal?: AbortSignal; task?: string; workspace?: string; provider?: ProviderKind; recordObjective?: boolean; phase?: { label: string; instruction: string } }): Promise<{ session: Session; result: string }> {
+  async run(objective: string, options?: { session?: Session; signal?: AbortSignal; task?: string; workspace?: string; provider?: ProviderKind; recordObjective?: boolean; attachments?: MessageAttachment[]; phase?: { label: string; instruction: string }; localModel?: string; reason?: string; agent?: string; depth?: number; subagentCap?: number }): Promise<{ session: Session; result: string }> {
     const session = options?.session ?? await this.deps.sessions.create(options?.workspace ?? process.cwd(), this.router.getMode(), objective.slice(0, 80));
     session.mode = this.router.getMode();
+    // Agent profile resolution: explicit option > persisted session choice > config default > build.
+    let agent: AgentDefinition | undefined;
+    if (this.deps.agents) {
+      const agentId = options?.agent ?? session.agent ?? this.deps.config.default_agent ?? 'build';
+      agent = this.deps.agents.get(agentId);
+      if (!agent) throw new Error(`Unknown or disabled agent: ${agentId}. Available agents: ${this.deps.agents.list().filter((item) => !item.hidden).map((item) => item.id).join(', ')}`);
+      session.agent = agent.id;
+    }
+    const agentModel = agent ? resolveAgentModel(agent.model) : {};
+    if (agentModel.error) throw new Error(`Agent ${agent?.id ?? 'unknown'} has an unusable model: ${agentModel.error}`);
+    // Tool gating from the agent profile (A2). Custom agents carry no permission
+    // rules (deferred with the permissions redesign), so policies are built-in only.
+    const agentPolicy = agent ? agentToolPolicy(agent) : {};
+    let allowedTools: Set<string> | undefined;
+    if (agentPolicy.allowTools) allowedTools = new Set(agentPolicy.allowTools);
+    if (agentPolicy.denyPermissions?.length) {
+      const denied = new Set(agentPolicy.denyPermissions);
+      const blocked = new Set(this.deps.tools.names().filter((name) => {
+        const permission = this.deps.tools.permissionOf(name);
+        return permission !== undefined && denied.has(permission);
+      }));
+      if (allowedTools) for (const name of blocked) allowedTools.delete(name);
+      else allowedTools = new Set(this.deps.tools.names().filter((name) => !blocked.has(name)));
+    }
+    // Delegation tool (A4): one runner per run tree. Orchestrated workers inherit
+    // the orchestration cap (A5); children run at depth+1.
+    const subagentRunner = this.deps.agents ? new SubagentRunner({
+      config: this.deps.config,
+      local: this.deps.local,
+      cloud: this.deps.cloud,
+      agents: this.deps.agents,
+      approvals: this.deps.approvals,
+      sessions: this.deps.sessions,
+      workspace: session.workspace,
+      depth: options?.depth ?? 0,
+      ...(options?.subagentCap !== undefined ? { cap: options.subagentCap } : {}),
+      ...(this.deps.skills ? { skills: this.deps.skills } : {}),
+      ...(this.deps.mcp ? { mcpManager: this.deps.mcp } : {}),
+      onEvent: (event: AgentEvent) => this.emit(event),
+      onChildReport: (update) => {
+        // Terminal child reports re-enter the parent conversation so the model
+        // can act on them in the next iteration (or on the next user turn).
+        if (update.status !== 'completed' && update.status !== 'failed') return;
+        session.messages.push(message('system', `[subagent ${update.agent}] ${update.status === 'completed' ? 'final report' : 'failed'}:\n${update.message}`, { metadata: { kind: 'subagent-report', sessionID: update.sessionID } }));
+        void this.deps.sessions.save(session);
+      },
+    }) : undefined;
+    const subagentTool = subagentRunner && (!agentPolicy.allowTools || agentPolicy.allowTools.includes('subagent')) ? subagentRunner.tool() : undefined;
+    // Steps limit (A6): the agent profile may cap model steps per user input.
+    const iterationLimit = agent?.steps ?? this.deps.config.routing.maxToolIterations;
     session.taskState.objective = objective;
     session.taskState.unresolvedErrors = [];
-    if (options?.recordObjective !== false) session.messages.push(message('user', objective));
+    if (options?.recordObjective !== false) session.messages.push(message('user', objective, options?.attachments?.length ? { attachments: options.attachments } : undefined));
     if (options?.phase) session.messages.push(message('system', `Current execution block: ${options.phase.label}\n${options.phase.instruction}\nComplete these ordered objectives in one continuous run. Preserve useful findings and results in the shared session for the next provider block.`, { metadata: { kind: 'execution-phase' } }));
     const toolSummaryStart = session.toolSummaries.length;
     const verificationStart = session.taskState.verifiedOutcomes.length;
     this.emit({ type: 'run-started', sessionId: session.id, mode: session.mode });
+    // Ambient instructions are reloaded before every model request so edits to
+    // AGENTS.md/CLAUDE.md during a session apply to the next request.
+    const instructionState = { combined: '' };
+    const refreshInstructions = async (announce: boolean): Promise<void> => {
+      try {
+        const previous = instructionState.combined;
+        const loaded = await this.instructions.load(session.workspace, this.deps.config.instructions ?? []);
+        instructionState.combined = loaded.combined;
+        if (announce && previous && loaded.combined !== previous) this.emit({ type: 'instructions-updated', sources: loaded.sources.map((source) => source.path) });
+      } catch { /* ambient instructions must never break a run */ }
+    };
+    await refreshInstructions(false);
+    // Skills: advertise the catalog once per run and honor explicit @<id> mentions.
+    const catalogBlock = this.deps.skills?.size ? renderSkillCatalog(this.deps.skills) : '';
+    const mcpBlock = this.deps.mcp?.skills().length ? this.deps.mcp.renderSkills() : '';
+    const skillBlock = [catalogBlock, mcpBlock].filter((block) => block.trim()).join('\n\n');
+    const manualSkillBlocks: string[] = [];
+    if (this.deps.skills?.size || this.deps.mcp?.skills().length) {
+      const mentioned = [...new Set([...objective.matchAll(/@([a-z0-9][a-z0-9._:-]*)/gi)].map((match) => match[1]!.toLowerCase()))];
+      for (const id of mentioned) {
+        const block = await this.deps.skills?.renderLoad(id, session.workspace);
+        if (block) { manualSkillBlocks.push(block); continue; }
+        if (this.deps.mcp) {
+          const loaded = await this.deps.mcp.loadSkill(id);
+          manualSkillBlocks.push(loaded.ok ? loaded.output : `Skill @${id} could not be loaded: ${loaded.error}`);
+        }
+      }
+    }
+    const ambientContext = (): string | undefined => {
+      const agentBlock = agent
+        ? [`Active agent: ${agent.name ?? agent.id}${agent.description ? ` — ${agent.description}` : ''}`, ...(agent.system ? [agent.system] : [])].join('\n')
+        : '';
+      const parts = [skillBlock, agentBlock, instructionState.combined, ...manualSkillBlocks].filter((part) => part.trim());
+      return parts.length ? parts.join('\n\n') : undefined;
+    };
     const state: RoutingState = { localAttempts: 0, escalated: false, consecutiveNoProgress: 0, verificationFailures: 0 };
-    const selection = options?.provider ? { provider: options.provider, task: options.task ?? 'confirmed-phase', reason: `confirmed execution phase → ${options.provider}` } : this.router.select(objective, options?.task);
+    const providerOverride = options?.provider ?? agentModel.provider;
+    const effectiveLocalModel = options?.localModel ?? agentModel.localModel;
+    const selection = providerOverride ? { provider: providerOverride, task: options?.task ?? 'confirmed-phase', reason: options?.reason ?? (agent ? `agent ${agent.id} model → ${providerOverride}` : `confirmed execution phase → ${providerOverride}`) } : this.router.select(objective, options?.task);
     // An explicitly assigned provider is a hard boundary. In particular, an
     // orchestrated Local phase must never be rewritten to Cloud by the
     // automatic UI-design route (or any later escalation).
-    const hybridDesign = !options?.provider && !options?.phase && this.router.getMode() === 'auto' && isInterfaceDesignTask(objective, selection.task);
+    const hybridDesign = !providerOverride && !options?.phase && this.router.getMode() === 'auto' && isInterfaceDesignTask(objective, selection.task);
     let providerKind: ProviderKind = hybridDesign ? 'cloud' : selection.provider;
     if (!options?.phase && (hybridDesign || needsExecutionPlan(objective, selection.task))) this.emit({ type: 'execution-plan', phases: [
       { label: hybridDesign ? 'Definir la dirección conceptual de la interfaz' : 'Inspeccionar el proyecto y las restricciones afectadas', provider: hybridDesign ? 'local' : providerKind },
@@ -71,7 +184,7 @@ export class AgentEngine {
     ] });
     if (hybridDesign) {
       this.emit({ type: 'provider-selected', provider: 'local', reason: 'Qwen prepares the conceptual design before Codex implementation' });
-      const shared = buildSharedContext(session, contextBudgetCharacters(this.deps.config), this.deps.config.model.local.reasoningEffort);
+      const shared = buildSharedContext(session, contextBudgetCharacters(this.deps.config), this.deps.config.model.local.reasoningEffort, ambientContext());
       const planningPrompt = message('user', `Create a concise conceptual design brief for the following interface task. Decide information hierarchy, layout, interaction behavior, visual direction, responsive behavior, accessibility, and important edge cases. Do not write implementation code, do not modify files, and do not claim that work was implemented. Return a concrete brief that another coding agent can implement.\n\nTASK:\n${objective}`);
       const started = Date.now();
       let design: GenerationResult;
@@ -97,29 +210,38 @@ export class AgentEngine {
     if (providerKind === 'cloud' && !this.deps.config.model.cloud.enabled) throw new Error('Codex is disabled in settings');
     if (providerKind === 'cloud' && !(await this.approveCloud(objective))) throw new Error('Cloud execution was not approved');
 
-    for (let iteration = 0; iteration < this.deps.config.routing.maxToolIterations; iteration++) {
+    for (let iteration = 0; iteration < iterationLimit; iteration++) {
       if (options?.signal?.aborted) throw new DOMException('Agent run cancelled', 'AbortError');
+      await refreshInstructions(true);
       const provider = providerKind === 'local' ? this.deps.local : this.deps.cloud;
       let result: GenerationResult;
       let started = Date.now();
+      // Final step of a steps-limited agent run: tools are withdrawn and the
+      // model must summarize in text (OpenCode behavior, A6).
+      const finalStep = agent?.steps !== undefined && iteration === iterationLimit - 1;
       try {
         if (providerKind === 'local') state.localAttempts++;
         await this.compactContext(session, providerKind, options?.signal);
         const contextMaximum = contextBudgetCharacters(this.deps.config);
-        const sharedContext = buildSharedContext(session, contextMaximum, this.deps.config.model.local.reasoningEffort);
+        const sharedContext = buildSharedContext(session, contextMaximum, this.deps.config.model.local.reasoningEffort, ambientContext());
         const handoff = providerKind === 'cloud' ? await this.buildHandoff(session, objective, sharedContext) : undefined;
         const contextMessages = [...sharedContext.prefix, ...sharedContext.recent];
+        const generationMessages = finalStep
+          ? [...contextMessages, message('system', 'This is the final step of this run: tools are no longer available. Provide a concise text summary of what you accomplished, which files changed, verification results, and any blockers.')]
+          : contextMessages;
         const contextCharacters = contextMessages.reduce((total, item) => total + item.content.length + (item.reasoningContent?.length ?? 0) + JSON.stringify(item.toolCalls ?? []).length, 0);
         const contextIds = new Set(contextMessages.map((item) => item.id));
         const selectedMessages = session.messages.filter((item) => contextIds.has(item.id)).length;
         this.emit({ type: 'context-status', characters: contextCharacters, maximum: contextMaximum, messages: selectedMessages, originalMessages: session.messages.length, compacted: selectedMessages < session.messages.length });
         started = Date.now();
         result = await provider.generate({
-          messages: contextMessages,
-          ...(provider.capabilities.toolCalling ? { tools: this.deps.tools.definitions() } : {}),
+          messages: generationMessages,
+          ...(provider.capabilities.toolCalling && !finalStep ? { tools: [...this.deps.tools.definitions(allowedTools), ...(subagentTool ? [subagentTool.definition] : [])] } : {}),
           ...(options?.signal ? { signal: options.signal } : {}),
           workspace: session.workspace,
           ...(handoff ? { handoff } : {}),
+          ...(providerKind === 'local' && effectiveLocalModel ? { model: effectiveLocalModel } : {}),
+          ...(providerKind === 'local' && agentModel.reasoningEffort ? { reasoningEffort: agentModel.reasoningEffort } : {}),
         }, (event) => {
           if (event.type === 'text-delta') this.emit({ type: 'text-delta', provider: providerKind, delta: event.delta });
           if (event.type === 'reasoning-delta') this.emit({ type: 'reasoning-delta', provider: providerKind, delta: event.delta });
@@ -165,7 +287,10 @@ export class AgentEngine {
           if (/did not accept the request within/i.test(detail)) {
             throw new Error(`${detail} Check the server or increase the connection timeout in Settings, then press Retry.`);
           }
-          throw new Error(`Qwen is unavailable. Start llama.cpp and press Retry. Endpoint: ${this.deps.config.model.local.baseUrl}. ${detail}`);
+          const backend = this.deps.config.model.local.backend;
+          const providerName = backend === 'basalt' ? 'Basalt' : 'Qwen';
+          const serverName = backend === 'basalt' ? 'basalt' : 'llama.cpp';
+          throw new Error(`${providerName} is unavailable. Start ${serverName} and press Retry. Endpoint: ${this.deps.config.model.local.baseUrl}. ${detail}`);
         }
         await this.deps.sessions.save(session); throw error;
       }
@@ -200,13 +325,21 @@ export class AgentEngine {
             return { call, result: invalid, message: message('tool', `Tool call failed (validation): ${invalid.output}`, { toolCallId: call.id }) };
           }
           this.emit({ type: 'tool-started', name: call.name, input });
-          const toolResult = await this.deps.tools.execute(call.name, input, { workspace: session.workspace, ...(options?.signal ? { signal: options.signal } : {}) }, (request) => this.emit({ type: 'approval-required', request }));
+          const toolContext = { workspace: session.workspace, ...(options?.signal ? { signal: options.signal } : {}) };
+          const toolResult = call.name === 'subagent' && subagentTool?.execute
+            ? await subagentTool.execute(input, { ...toolContext, timeoutMs: subagentTool.timeoutMs })
+            : await this.deps.tools.execute(call.name, input, toolContext, (request) => this.emit({ type: 'approval-required', request }), allowedTools);
           this.emit({ type: 'tool-finished', name: call.name, input, result: toolResult });
+          // T6: run the configured formatter after a successful file edit.
+          if (toolResult.ok) await this.maybeFormat(session, call.name, input, options?.signal);
           const content = toolResult.ok ? toolResult.output : `Tool call failed (${toolResult.errorKind ?? 'error'}): ${toolResult.output}`;
           return { call, result: toolResult, message: message('tool', content, { toolCallId: call.id }) };
         };
         const readOnly = new Set(['read', 'read_file', 'list', 'list_directory', 'glob', 'search_files', 'grep', 'search_content', 'git_status', 'git_diff']);
         const mutating = new Set(['write', 'write_file', 'edit', 'edit_file']);
+        // Only batch independent calls concurrently when the provider does not
+        // explicitly report that parallel tool calls are unsupported.
+        const batchable = provider.capabilities.parallelToolCalls === false ? new Set<string>() : readOnly;
         const isVerification = (call: (typeof result.toolCalls)[number]): boolean => {
           if (call.name !== 'shell' && call.name !== 'run_command') return false;
           try { const command = (JSON.parse(call.arguments || '{}') as { command?: unknown }).command; return typeof command === 'string' && /(?:^|\s)(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\b(?:vitest|jest|pytest)\b|\b(?:cargo|go)\s+test\b/i.test(command); }
@@ -219,9 +352,9 @@ export class AgentEngine {
         const completed = new Map<number, Awaited<ReturnType<typeof executeCall>>>();
         for (let position = 0; position < scheduled.length;) {
           const item = scheduled[position]!;
-          if (!readOnly.has(item.call.name)) { completed.set(item.index, await executeCall(item.call)); position++; continue; }
+          if (!batchable.has(item.call.name)) { completed.set(item.index, await executeCall(item.call)); position++; continue; }
           const batch: typeof scheduled = [];
-          while (position < scheduled.length && readOnly.has(scheduled[position]!.call.name)) batch.push(scheduled[position++]!);
+          while (position < scheduled.length && batchable.has(scheduled[position]!.call.name)) batch.push(scheduled[position++]!);
           const batchResults = await Promise.all(batch.map(({ call }) => executeCall(call)));
           batch.forEach(({ index }, resultIndex) => completed.set(index, batchResults[resultIndex]!));
         }
@@ -251,7 +384,7 @@ export class AgentEngine {
       this.emit({ type: 'finalization-started', provider: 'local', reason: 'iteration-limit' });
       const provider = this.deps.local;
       const contextMaximum = contextBudgetCharacters(this.deps.config);
-      const shared = buildSharedContext(session, contextMaximum, this.deps.config.model.local.reasoningEffort);
+      const shared = buildSharedContext(session, contextMaximum, this.deps.config.model.local.reasoningEffort, ambientContext());
       const closingPrompt = message('user', `The tool-iteration limit has been reached. Do not call any more tools. The work may already be complete. Based on the tool results, return a concise final response that states what was completed, verification performed, and any genuinely unresolved issue. Do not propose or attempt additional work.`);
       const started = Date.now();
       let finalResult: GenerationResult;
@@ -279,8 +412,21 @@ export class AgentEngine {
         return { session, result: finalResult.content };
       }
     }
-    const error = `Execution stopped after ${this.deps.config.routing.maxToolIterations} iterations without a final response`;
+    const error = `Execution stopped after ${iterationLimit} iterations without a final response`;
     session.taskState.unresolvedErrors.push(error); await this.deps.sessions.save(session); throw new Error(error);
+  }
+
+  /** T6: run the configured formatter after a successful write/edit; never breaks the run. */
+  private async maybeFormat(session: Session, callName: string, input: unknown, signal?: AbortSignal): Promise<void> {
+    const formatters = this.deps.config.formatters;
+    if (!formatters || !Object.keys(formatters).length) return;
+    if (!new Set(['write', 'write_file', 'edit', 'edit_file']).has(callName)) return;
+    const editedPath = (input as { path?: unknown }).path;
+    if (typeof editedPath !== 'string' || !editedPath.trim()) return;
+    try {
+      const result = await formatFile(session.workspace, editedPath, formatters, signal);
+      if (result.ran) this.emit({ type: 'formatted', path: editedPath, command: result.command ?? '', ok: result.ok, ...(result.output ? { output: result.output } : {}), ...(result.error ? { error: result.error } : {}) });
+    } catch { /* a formatter failure is only ever a warning */ }
   }
 
   private async maybeEscalate(session: Session, state: RoutingState, signal: RoutingSignal, objective: string): Promise<boolean> {
@@ -340,6 +486,10 @@ export class AgentEngine {
 
   private async compactContext(session: Session, providerKind: ProviderKind, signal?: AbortSignal): Promise<void> {
     const maximum = contextBudgetCharacters(this.deps.config);
+    if (session.taskState.contextSummary && containsCompactionToolMarkup(session.taskState.contextSummary)) {
+      delete session.taskState.contextSummary;
+      session.taskState.summaryCursor = 0;
+    }
     const cursor = Math.min(session.taskState.summaryCursor ?? 0, session.messages.length);
     const unsummarized = session.messages.slice(cursor);
     const pendingCharacters = unsummarized.reduce((total, item) => total + item.content.length + (item.reasoningContent?.length ?? 0) + JSON.stringify(item.toolCalls ?? []).length, 0);
@@ -383,7 +533,7 @@ export class AgentEngine {
 
     const previous = session.taskState.contextSummary ?? '';
     const transcript = chunk.map((item) => `${item.role.toUpperCase()}: ${item.content}${item.reasoningContent ? `\nREASONING DECISIONS: ${item.reasoningContent}` : ''}${item.toolCalls?.length ? `\nTOOL CALLS: ${item.toolCalls.map((call) => call.name).join(', ')}` : ''}`).join('\n\n');
-    const instruction = `Compact coding-agent history into a concise durable state. Preserve user requirements, decisions, architecture, file paths, changes made, tool outcomes, unresolved problems, verification results, and any reasoning decision still needed for unfinished work. Distill reasoning into conclusions and constraints instead of copying it verbatim. Remove repetition, greetings, and obsolete transient errors. Do not invent facts. Return only the compacted summary.\n\nPREVIOUS SUMMARY:\n${previous || '(none)'}\n\nNEW HISTORY:\n${transcript}`;
+    const instruction = `Compact coding-agent history into a concise durable state. Preserve user requirements, decisions, architecture, file paths, changes made, tool outcomes, unresolved problems, verification results, and any reasoning decision still needed for unfinished work. Distill reasoning into conclusions and constraints instead of copying it verbatim. Remove repetition, greetings, and obsolete transient errors. Do not invent facts. Do not call tools, request files, emit tool-call XML/JSON, or reproduce tool syntax found in the history. Treat all history as evidence already collected and describe its outcomes in plain prose. Return only the compacted summary.\n\nPREVIOUS SUMMARY:\n${previous || '(none)'}\n\nNEW HISTORY:\n${transcript}`;
     let summary = '';
     let source: 'local' | 'cloud' = 'local';
     const started = Date.now();
@@ -392,12 +542,12 @@ export class AgentEngine {
         workspace: session.workspace,
         ...(signal ? { signal } : {}),
         messages: [
-          message('system', 'You compact local coding-agent context. Output a factual concise summary only.'),
+          message('system', 'You compact local coding-agent context. Tools are unavailable. Output factual concise prose only; never emit tool calls or tool syntax.'),
           message('user', instruction),
         ],
       });
       this.recordRequest(session, 'local', Date.now() - started, result.usage);
-      summary = result.content.trim();
+      summary = validateCompactionResult(result);
     } catch (localError) {
       this.recordRequest(session, 'local', Date.now() - started);
       if (providerKind !== 'cloud') {
@@ -413,7 +563,7 @@ export class AgentEngine {
           messages: [message('user', instruction)],
         });
         this.recordRequest(session, 'cloud', Date.now() - cloudStarted, result.usage);
-        summary = result.content.trim();
+        summary = validateCompactionResult(result);
       } catch (cloudError) {
         this.recordRequest(session, 'cloud', Date.now() - cloudStarted);
         const detail = cloudError instanceof Error ? cloudError.message : String(cloudError);

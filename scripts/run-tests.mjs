@@ -19,6 +19,7 @@ try {
       TEMP: testTemporaryRoot,
       TMP: testTemporaryRoot,
       TMPDIR: testTemporaryRoot,
+      LIMINAL_WORKTREE_ROOT: path.join(testTemporaryRoot, 'worktrees'),
     },
   });
   const exitCode = await new Promise((resolve, reject) => {

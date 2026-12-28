@@ -1,11 +1,17 @@
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { defaultConfig } from '@liminal/config';
 import type { GenerationRequest, GenerationResult, ModelProvider, OrchestrationEvent } from '@liminal/shared';
+import { AgentRegistry } from './agents.js';
 import { MultiAgentOrchestrator } from './orchestration.js';
 import { SessionStore } from './session.js';
+
+const execFileAsync = promisify(execFile);
+const git = async (cwd: string, args: string[]) => (await execFileAsync('git', ['-C', cwd, ...args], { windowsHide: true })).stdout;
 
 class QueueProvider implements ModelProvider {
   readonly id = 'mock'; readonly capabilities = { streaming: true, toolCalling: true, usage: true };
@@ -17,7 +23,42 @@ class QueueProvider implements ModelProvider {
   }
 }
 
+/** Provider that dispatches on request content; used where several actors share one provider. */
+class DispatchProvider implements ModelProvider {
+  readonly id = 'mock'; readonly kind = 'local' as const; readonly capabilities = { streaming: true, toolCalling: true, usage: true };
+  readonly requests: GenerationRequest[] = [];
+  constructor(private readonly respond: (request: GenerationRequest) => GenerationResult) {}
+  async generate(request: GenerationRequest): Promise<GenerationResult> {
+    this.requests.push(request);
+    return this.respond(request);
+  }
+}
+
 describe('MultiAgentOrchestrator', () => {
+  it('uses a Git worktree, overlays dirty state, integrates output, and removes the worktree', async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-git-worktree-'));
+    await git(workspace, ['init', '-q']); await git(workspace, ['config', 'user.name', 'Liminal Test']); await git(workspace, ['config', 'user.email', 'liminal@test.invalid']);
+    await writeFile(path.join(workspace, 'input.txt'), 'committed', 'utf8'); await git(workspace, ['add', 'input.txt']); await git(workspace, ['commit', '-qm', 'initial']);
+    await writeFile(path.join(workspace, 'input.txt'), 'dirty working state', 'utf8');
+    const config = defaultConfig(); config.model.mode = 'local';
+    const local = new QueueProvider('local', [
+      { content: JSON.stringify({ contracts: [], tasks: [{ id: 'worker', title: 'Worktree component', objective: 'Read input and create output', provider: 'local', dependencies: [], ownedPaths: ['output.txt'], contractIds: [], steps: ['Read current input', 'Create output', 'Verify output'], acceptance: ['output exists'] }] }), toolCalls: [] },
+      { content: '', toolCalls: [{ id: 'read', name: 'read', arguments: JSON.stringify({ path: 'input.txt' }) }] },
+      { content: '', toolCalls: [{ id: 'write', name: 'write', arguments: JSON.stringify({ path: 'output.txt', content: 'from worktree' }) }] },
+      { content: 'Worktree task complete.', toolCalls: [] },
+      { content: 'Integration verified.', toolCalls: [] },
+    ]);
+    const events: OrchestrationEvent[] = [];
+    const sessions = new SessionStore(path.join(workspace, '.liminal', 'sessions')); const parent = await sessions.create(workspace, 'local');
+    const orchestrator = new MultiAgentOrchestrator({ config, local, cloud: new QueueProvider('cloud', []), approvals: { approve: async () => true }, parentSessions: sessions, onEvent: (event) => events.push(event) });
+    await orchestrator.run('Create output from the current dirty input', workspace, parent);
+    expect(JSON.stringify(local.requests[2]?.messages)).toContain('dirty working state');
+    expect(await readFile(path.join(workspace, 'output.txt'), 'utf8')).toBe('from worktree');
+    expect(events.some((event) => event.type === 'parallel-agent-updated' && event.agent.progress?.includes('Git worktree'))).toBe(true);
+    const worktrees = await git(workspace, ['worktree', 'list', '--porcelain']);
+    expect(worktrees.match(/^worktree /gm)).toHaveLength(1);
+  });
+
   it('rejects a generic one-line implementation plan and asks for concrete ordered steps', async () => {
     const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-plan-detail-repair-'));
     const config = defaultConfig();
@@ -33,7 +74,7 @@ describe('MultiAgentOrchestrator', () => {
     expect(local.requests[1]?.messages.at(-1)?.content).toContain('3-7 concrete ordered steps');
   });
 
-  it('preserves a real multi-worker decomposition by materializing an omitted dependency contract', async () => {
+  it('turns an interface-only dependency into a shared contract and parallel work', async () => {
     const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-plan-contract-repair-'));
     const config = defaultConfig();
     const local = new QueueProvider('local', [{ content: JSON.stringify({ contracts: [], tasks: [
@@ -47,6 +88,7 @@ describe('MultiAgentOrchestrator', () => {
     expect(plan.contracts).toHaveLength(1);
     expect(plan.contracts[0]).toMatchObject({ ownerTaskId: 'logic', consumers: ['ui'] });
     expect(plan.tasks[1]?.contractIds).toContain(plan.contracts[0]?.id);
+    expect(plan.tasks[1]?.dependencies).toEqual([]);
     expect(local.requests).toHaveLength(1);
   });
 
@@ -145,7 +187,7 @@ describe('MultiAgentOrchestrator', () => {
     const config = defaultConfig(); config.model.mode = 'local';
     const plan = { contracts: [{ id: 'a-to-b', description: 'A supplies requirements to B', ownerTaskId: 'a', consumers: ['b'], acceptance: ['B applies the requirement'] }], tasks: [
       { id: 'a', title: 'Requirements component', objective: 'Create a.txt and request the required b.txt value', provider: 'local', dependencies: [], ownedPaths: ['a.txt'], contractIds: [], steps: ['Inspect requirements', 'Create A output', 'Verify the handoff'], acceptance: ['A exists'] },
-      { id: 'b', title: 'Owned output component', objective: 'Maintain b.txt', provider: 'local', dependencies: ['a'], ownedPaths: ['b.txt'], contractIds: ['a-to-b'], steps: ['Read the handoff', 'Apply the owned change', 'Verify B output'], acceptance: ['B contains requested value'] },
+      { id: 'b', title: 'Owned output component', objective: 'Maintain b.txt', provider: 'local', dependencies: ['a'], dependencyDetails: [{ taskId: 'a', kind: 'artifact' as const, reason: 'B requires the concrete value requested by A during execution', requiredArtifact: 'The completed a.txt change request' }], ownedPaths: ['b.txt'], contractIds: ['a-to-b'], steps: ['Read the handoff', 'Apply the owned change', 'Verify B output'], acceptance: ['B contains requested value'] },
     ] };
     const local = new QueueProvider('local', [
       { content: JSON.stringify(plan), toolCalls: [] },
@@ -187,5 +229,35 @@ describe('MultiAgentOrchestrator', () => {
     expect(await readFile(path.join(workspace, 'package.json'), 'utf8')).toContain('node --test');
     expect(result.plan.tasks[0]?.ownedPaths).toContain('package.json');
     expect(result.reports[0]?.requests[0]).toMatchObject({ proposedChange: expect.stringContaining('package.json') });
+  });
+
+  it('lets orchestrated workers delegate but caps them at maxSubagents (A5)', async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-orchestrated-cap-'));
+    const config = defaultConfig(); config.model.mode = 'local';
+    // orchestration.maxSubagents defaults to 2; workers inherit that cap for the subagent tool.
+    let workerCalls = 0;
+    const local = new DispatchProvider((request) => {
+      const text = request.messages.map((item) => item.content).join('\n');
+      if (text.includes('general subagent')) return { content: 'Child report: delegated work finished.', toolCalls: [] };
+      if (text.includes('definitive flat coding-agent work plan')) return { content: JSON.stringify({ contracts: [], tasks: [{ id: 'worker', title: 'Capped delegation component', objective: 'Implement the bounded component with concrete ordered steps and verify it', provider: 'local', dependencies: [], ownedPaths: ['output.txt'], contractIds: [], steps: ['Inspect the workspace', 'Create the component output', 'Verify the output file'], acceptance: ['output.txt exists'] }] }), toolCalls: [] };
+      if (text.includes('You are subagent worker in a flat orchestration')) {
+        workerCalls++;
+        if (workerCalls <= 3) return { content: '', toolCalls: [{ id: `w${workerCalls}`, name: 'subagent', arguments: JSON.stringify({ prompt: `Spawn child ${workerCalls}`, agent: 'general' }) }] };
+        return { content: 'Worker done.', toolCalls: [] };
+      }
+      if (text.includes('Perform final integration')) return { content: 'Integration verified.', toolCalls: [] };
+      throw new Error('Unexpected orchestration request');
+    });
+    const agents = await AgentRegistry.discover(workspace, {}, { homeDir: path.join(workspace, '.no-home') });
+    const sessions = new SessionStore(path.join(workspace, '.liminal', 'sessions'));
+    const parent = await sessions.create(workspace, 'local');
+    const orchestrator = new MultiAgentOrchestrator({ config, local, cloud: new QueueProvider('cloud', []), approvals: { approve: async () => true }, parentSessions: sessions, agents });
+    const result = await orchestrator.run('Create the capped component', workspace, parent);
+    expect(result.reports[0]).toMatchObject({ taskId: 'worker', status: 'completed' });
+    const workerRequests = local.requests.filter((request) => request.messages.some((item) => item.content.includes('You are subagent worker in a flat orchestration')));
+    // The worker sees the delegation tool and exhausts the inherited cap on the third attempt.
+    expect(workerRequests[0]?.tools?.map((tool) => tool.name)).toContain('subagent');
+    expect(workerRequests).toHaveLength(4);
+    expect(workerRequests[3]?.messages.some((item) => item.role === 'tool' && item.content.includes('Subagent limit for this run reached'))).toBe(true);
   });
 });

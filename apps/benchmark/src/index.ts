@@ -247,7 +247,7 @@ const executeLiminal = async (manifest: BenchmarkManifest, workspace: string, ru
   const cloud = new ObservedProvider(new CodexCliProvider({ executable: config.model.cloud.executable, timeoutMs: config.model.cloud.timeoutMs, ...(config.model.cloud.model ? { model: config.model.cloud.model } : {}) }), (event) => observeProvider(timeline, event));
   const approvals = new AllowAll();
   const sessions = new SessionStore(path.join(output, 'sessions'));
-  const tools = new ToolRegistry(createDefaultTools(config.context.maxToolOutputCharacters), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow' }, approvals);
+  const tools = new ToolRegistry(createDefaultTools(config.context.maxToolOutputCharacters), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow' }, approvals);
   const engine = new AgentEngine({ config, local, cloud, tools, sessions, approvals, onEvent: (event) => observeAgent(timeline, event) });
   const steps = manifest.steps?.length ? manifest.steps : manifest.prompt ? [{ prompt: manifest.prompt, ...(manifest.task ? { task: manifest.task } : {}) }] : [];
   if (!steps.length) throw new Error('Benchmark manifest requires prompt or at least one step');

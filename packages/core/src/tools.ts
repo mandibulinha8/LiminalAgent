@@ -1,8 +1,12 @@
-import { mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { z } from 'zod';
-import type { ApprovalHandler, PermissionKind, PermissionLevel, ToolContext, ToolResult, ToolSpec } from '@liminal/shared';
+import type { ApprovalHandler, PermissionKind, PermissionLevel, ToolContext, ToolDefinition, ToolResult, ToolSpec } from '@liminal/shared';
+import type { McpManager } from './mcp.js';
+import type { SkillCatalog } from './skills.js';
+import type { BackgroundProcessManager } from './background.js';
+import { parsePatch, planPatch } from './patch.js';
 
 const pathInput = z.object({ path: z.string().min(1).describe('Path relative to the active workspace. Do not construct or pass absolute temporary paths.') });
 const MAX_DEFAULT = 20_000;
@@ -12,6 +16,7 @@ function truncate(value: string, limit = MAX_DEFAULT): { output: string; truncat
   const half = Math.floor((limit - 100) / 2);
   return { output: `${value.slice(0, half)}\n...[truncated ${value.length - half * 2} characters]...\n${value.slice(-half)}`, truncated: true };
 }
+export { truncate as truncateOutput };
 
 function lexicalWorkspacePath(workspace: string, input: string): string {
   const root = path.resolve(workspace);
@@ -70,7 +75,7 @@ async function runProcess(command: string, args: string[], context: ToolContext,
 const destructivePattern = /(^|[\s;&|])(rm|del|erase|remove-item|ri)\b|(^|[\s;&|])(rmdir|rd)\b|\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--|restore\b)|\b(format|shutdown|mkfs|diskpart|clear-disk|initialize-disk)\b|\b(invoke-expression|iex)\b|\b(curl|wget|invoke-webrequest|iwr)\b[^\r\n|]*\|\s*(?:sh|bash|zsh|powershell|pwsh|iex)\b/i;
 export const isDestructiveCommand = (command: string): boolean => destructivePattern.test(command);
 
-export function createDefaultTools(maxOutput = MAX_DEFAULT): ToolSpec[] {
+export function createDefaultTools(maxOutput = MAX_DEFAULT, background?: BackgroundProcessManager): ToolSpec[] {
   const wrap = (definition: ToolSpec['definition'], permission: PermissionKind, timeoutMs: number, execute: ToolSpec['execute'], destructive = false): ToolSpec => ({ definition, permission, timeoutMs, execute, ...(destructive ? { destructive } : {}) });
   return [
     wrap({ name: 'read', description: 'Read a UTF-8 text file inside the workspace. Use maxCharacters for large files and read only what is needed.', inputSchema: schema(pathInput.extend({ maxCharacters: z.number().int().positive().optional() })) }, 'read', 10_000, async (input, context) => {
@@ -91,22 +96,141 @@ export function createDefaultTools(maxOutput = MAX_DEFAULT): ToolSpec[] {
     wrap({ name: 'grep', description: 'Search text in workspace files using ripgrep. Use this instead of shell commands when locating symbols or text.', inputSchema: schema(z.object({ query: z.string().min(1), path: z.string().default('.'), glob: z.string().optional(), maxResults: z.number().int().positive().max(1000).default(200) })) }, 'read', 15_000, async (input, context) => {
       try { const data = z.object({ query: z.string().min(1), path: z.string().default('.'), glob: z.string().optional(), maxResults: z.number().int().positive().max(1000).default(200) }).parse(input); await safePath(context.workspace, data.path); const args = ['-n', '--no-heading', '--max-count', String(data.maxResults), ...(data.glob ? ['-g', data.glob] : []), '--', data.query, data.path]; return runProcess('rg', args, { ...context, timeoutMs: 15_000 }, { limit: maxOutput, successCodes: [0, 1] }); } catch (error) { return failure(error, error instanceof z.ZodError ? 'validation' : 'execution'); }
     }),
-    wrap({ name: 'shell', description: 'Run a non-destructive shell command in the workspace for builds, tests, Git, or tasks without a dedicated tool. Destructive command patterns are always denied.', inputSchema: schema(z.object({ command: z.string().min(1), timeoutMs: z.number().int().positive().max(300_000).optional() })) }, 'shell', 60_000, async (input, context) => {
-      try { const data = z.object({ command: z.string().min(1), timeoutMs: z.number().int().positive().max(300_000).optional() }).parse(input); if (isDestructiveCommand(data.command)) return failure('Destructive shell command denied by policy', 'permission'); const shell = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh'; const args = process.platform === 'win32' ? ['-NoProfile', '-NonInteractive', '-Command', data.command] : ['-c', data.command]; return runProcess(shell, args, { ...context, timeoutMs: data.timeoutMs ?? context.timeoutMs }, { limit: maxOutput }); } catch (error) { return failure(error, error instanceof z.ZodError ? 'validation' : 'execution'); }
+    wrap({ name: 'shell', description: 'Run a non-destructive shell command in the workspace for builds, tests, Git, or tasks without a dedicated tool. Destructive command patterns are always denied. For a long-lived command (dev server, watcher) set background: true — it returns an id immediately, keeps running after the call, and reports completion later.', inputSchema: schema(z.object({ command: z.string().min(1), timeoutMs: z.number().int().positive().max(300_000).optional(), background: z.boolean().default(false) })) }, 'shell', 60_000, async (input, context) => {
+      try { const data = z.object({ command: z.string().min(1), timeoutMs: z.number().int().positive().max(300_000).optional(), background: z.boolean().default(false) }).parse(input); if (isDestructiveCommand(data.command)) return failure('Destructive shell command denied by policy', 'permission'); const shell = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh'; const args = process.platform === 'win32' ? ['-NoProfile', '-NonInteractive', '-Command', data.command] : ['-c', data.command]; if (data.background) { if (!background) return failure('Background shell is not available in this context', 'validation'); const id = background.start(shell, args, { cwd: context.workspace, workspace: context.workspace, ...(data.timeoutMs ? { timeoutMs: data.timeoutMs } : {}), label: data.command }); return success(`Started background process ${id}: ${data.command}\nIt keeps running after this call returns; you will be notified when it finishes.`, maxOutput, { backgroundId: id }); } return runProcess(shell, args, { ...context, timeoutMs: data.timeoutMs ?? context.timeoutMs }, { limit: maxOutput }); } catch (error) { return failure(error, error instanceof z.ZodError ? 'validation' : 'execution'); }
     }),
     wrap({ name: 'git_status', description: 'Show concise Git workspace status.', inputSchema: schema(z.object({})) }, 'git', 15_000, async (_input, context) => runProcess('git', ['status', '--short', '--branch'], context, { limit: maxOutput })),
     wrap({ name: 'git_diff', description: 'Show Git diff, optionally staged.', inputSchema: schema(z.object({ staged: z.boolean().default(false) })) }, 'git', 15_000, async (input, context) => { try { const data = z.object({ staged: z.boolean().default(false) }).parse(input); return runProcess('git', ['diff', ...(data.staged ? ['--staged'] : [])], context, { limit: maxOutput }); } catch (error) { return failure(error, 'validation'); } }),
   ];
 }
 
+/** The `skill` tool: loads one discovered skill's instructions into the conversation (filesystem catalog and, optionally, MCP-served skills). */
+export const createSkillTool = (catalog: SkillCatalog, options?: { manager?: McpManager }): ToolSpec => ({
+  definition: {
+    name: 'skill',
+    description: 'Load the instructions and bundled resource paths of one available skill into the conversation. Use the exact skill id from the advertised skills list; do not guess. For skills served by MCP servers (ids like "server:skill"), pass the optional uri to load one of the skill\'s listed supporting files.',
+    inputSchema: schema(z.object({ id: z.string().min(1), uri: z.string().min(1).optional() })),
+  },
+  permission: 'read',
+  timeoutMs: options?.manager ? 60_000 : 10_000,
+  execute: async (input, context) => {
+    try {
+      const data = z.object({ id: z.string().min(1), uri: z.string().min(1).optional() }).parse(input);
+      const loaded = await catalog.renderLoad(data.id, context.workspace);
+      if (loaded !== undefined) return success(loaded);
+      if (options?.manager) {
+        const mcp = await options.manager.loadSkill(data.id, data.uri);
+        if (mcp.ok) return success(mcp.output);
+        if (!(mcp.errorKind === 'validation' && mcp.error.startsWith('Unknown MCP skill'))) return failure(mcp.error, mcp.errorKind);
+      }
+      const available = [...catalog.list().map((skill) => skill.id), ...(options?.manager?.skills().map((skill) => skill.id) ?? [])];
+      return failure(`Unknown skill: ${data.id}. Available skills: ${available.join(', ') || '(none)'}`, 'validation');
+    } catch (error) { return failure(error, error instanceof z.ZodError ? 'validation' : 'execution'); }
+  },
+});
+
+/**
+ * The `patch` tool (T2): applies a multi-file OpenCode-format patch atomically.
+ * Every affected path passes through workspace containment and the existing
+ * file-edits permission category (`write`). If any hunk or file operation fails,
+ * the whole patch is rolled back to its pre-patch state (all-or-nothing).
+ */
+export const createPatchTool = (maxOutput = MAX_DEFAULT): ToolSpec => ({
+  definition: {
+    name: 'patch',
+    description: 'Apply a multi-file patch in OpenCode format in one atomic operation. Sections start with "*** Add File: <path>", "*** Update File: <path>" (with @@ hunks of context/-removed/+added lines), "*** Delete File: <path>", or "*** Move File: <from> -> <to>". Paths are workspace-relative. The patch is all-or-nothing: if any hunk fails to apply, nothing is changed.',
+    inputSchema: schema(z.object({ patchText: z.string().min(1).describe('The complete patch text in OpenCode format.') })),
+  },
+  permission: 'write',
+  timeoutMs: 60_000,
+  execute: async (input, context): Promise<ToolResult> => {
+    try {
+      const data = z.object({ patchText: z.string().min(1) }).parse(input);
+      const { operations } = parsePatch(data.patchText);
+      // Collect every referenced path and resolve it inside the workspace.
+      const relativePaths = new Set<string>();
+      for (const operation of operations) {
+        if (operation.kind === 'move') { relativePaths.add(operation.from); relativePaths.add(operation.to); }
+        else relativePaths.add(operation.path);
+      }
+      const absolute = new Map<string, string>();
+      for (const relative of relativePaths) absolute.set(relative, await safePath(context.workspace, relative, true));
+      const exists = async (target: string): Promise<boolean> => { try { await stat(target); return true; } catch { return false; } };
+      // Snapshot the pre-patch state of every affected path for rollback.
+      const snapshots = new Map<string, string | undefined>();
+      for (const target of absolute.values()) {
+        snapshots.set(target, (await exists(target)) ? await readFile(target, 'utf8') : undefined);
+      }
+      const view = {
+        read: (relative: string): string | undefined => snapshots.get(absolute.get(relative)!),
+        exists: (relative: string): boolean => snapshots.get(absolute.get(relative)!) !== undefined,
+      };
+      // Validate the whole plan (parse errors, duplicate/missing/existing paths, hunk matches)
+      // before touching disk. planPatch throws on the first problem.
+      const planned = planPatch(data.patchText, view.read, view.exists);
+      const rollback = async (): Promise<void> => {
+        for (const [target, original] of snapshots) {
+          try {
+            if (original === undefined) await unlink(target);
+            else { await mkdir(path.dirname(target), { recursive: true }); await writeFile(target, original, 'utf8'); }
+          } catch { /* best-effort restore */ }
+        }
+      };
+      const summary: string[] = [];
+      try {
+        for (const change of planned) {
+          const operation = change.operation;
+          if (operation.kind === 'add') {
+            const target = absolute.get(operation.path)!;
+            await mkdir(path.dirname(target), { recursive: true });
+            await writeFile(target, change.content ?? '', 'utf8');
+            summary.push(`Added ${operation.path}`);
+          } else if (operation.kind === 'update') {
+            const target = absolute.get(operation.path)!;
+            await writeFile(target, change.content ?? '', 'utf8');
+            summary.push(`Updated ${operation.path} (${operation.hunks.length} hunk${operation.hunks.length === 1 ? '' : 's'})`);
+          } else if (operation.kind === 'delete') {
+            await unlink(absolute.get(operation.path)!);
+            summary.push(`Deleted ${operation.path}`);
+          } else {
+            await mkdir(path.dirname(absolute.get(operation.to)!), { recursive: true });
+            await rename(absolute.get(operation.from)!, absolute.get(operation.to)!);
+            summary.push(`Moved ${operation.from} -> ${operation.to}`);
+          }
+        }
+      } catch (error) {
+        await rollback();
+        return failure(`Patch failed and was rolled back: ${error instanceof Error ? error.message : String(error)}`, 'execution');
+      }
+      return success(`Patch applied (${planned.length} operation${planned.length === 1 ? '' : 's'}):\n${summary.join('\n')}`, maxOutput);
+    } catch (error) {
+      return failure(error, error instanceof z.ZodError ? 'validation' : 'execution');
+    }
+  },
+});
+
 export class ToolRegistry {
   private readonly tools = new Map<string, ToolSpec>();
   private readonly aliases: Record<string, string> = { read_file: 'read', write_file: 'write', edit_file: 'edit', list_directory: 'list', search_files: 'glob', search_content: 'grep', run_command: 'shell' };
   constructor(tools: ToolSpec[], private readonly levels: Record<PermissionKind, PermissionLevel>, private readonly approvals: ApprovalHandler) { for (const tool of tools) this.tools.set(tool.definition.name, tool); }
-  definitions() { return [...this.tools.values()].map((tool) => tool.definition); }
-  async execute(name: string, input: unknown, context: Omit<ToolContext, 'timeoutMs'>, onApproval?: (request: Parameters<ApprovalHandler['approve']>[0]) => void): Promise<ToolResult> {
+  /** Tool definitions, optionally restricted to an allowlist of canonical names (agent gating). */
+  definitions(allowed?: Set<string>): ToolDefinition[] {
+    const all = [...this.tools.values()];
+    if (!allowed) return all.map((tool) => tool.definition);
+    return all.filter((tool) => allowed.has(tool.definition.name)).map((tool) => tool.definition);
+  }
+  /** Permission category of a tool (alias-aware), for agent-level policy filtering. */
+  permissionOf(name: string): PermissionKind | undefined {
     const tool = this.tools.get(this.aliases[name] ?? name);
+    return tool?.permission;
+  }
+  /** Canonical names of every registered tool (for policy filtering). */
+  names(): string[] { return [...this.tools.keys()]; }
+  async execute(name: string, input: unknown, context: Omit<ToolContext, 'timeoutMs'>, onApproval?: (request: Parameters<ApprovalHandler['approve']>[0]) => void, allowed?: Set<string>): Promise<ToolResult> {
+    const resolved = this.aliases[name] ?? name;
+    const tool = this.tools.get(resolved);
     if (!tool) return failure(`Unknown tool: ${name}`, 'validation');
+    if (allowed && !allowed.has(resolved)) return failure(`Tool ${name} is not available to the active agent`, 'permission');
     const level = this.levels[tool.permission];
     if (level === 'deny') return failure(`${tool.permission} permission is denied`, 'permission');
     if (level === 'ask' && !this.approvals.isApproved?.(tool.permission)) {
