@@ -3,11 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { configSchema, loadConfig, type LiminalConfig } from '@liminal/config';
-import { AgentEngine, createDefaultTools, MultiAgentOrchestrator, RememberingApprovalHandler, SessionStore, ToolRegistry } from '@liminal/core';
+import { AgentEngine, AgentRegistry, BackgroundProcessManager, createDefaultTools, createMcpTools, createPatchTool, createSkillTool, McpManager, MultiAgentOrchestrator, RememberingApprovalHandler, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
 import { CodexCliProvider, LocalOpenAIProvider, type LocalContextInspection } from '@liminal/providers';
-import type { AgentEvent, ApprovalHandler, ApprovalRequest, ExecutionPhase, ModelMode, OrchestrationPlan, QueuedRun, Session } from '@liminal/shared';
+import type { AgentEvent, ApprovalHandler, ApprovalRequest, ExecutionParticipantUsage, ExecutionRunUsage, MessageAttachment, ModelMode, OrchestrationEvent, OrchestrationPlan, ProviderKind, QueuedRun, Session, ToolSpec, Usage, UsageLedger } from '@liminal/shared';
 import type { DesktopEvent, DesktopSnapshot } from './contracts.js';
-import { groupExecutionPhases, needsModelPlan, parseExecutionPlan } from './planning.js';
+import { needsModelPlan } from './planning.js';
 
 let mainWindow: BrowserWindow | undefined;
 let workspace = process.cwd();
@@ -20,14 +20,132 @@ let activeRun: AbortController | undefined;
 let activeRunTask: Promise<void> | undefined;
 let approvals: RememberingApprovalHandler;
 let runtimeTools: ToolRegistry;
+let skillCatalog: SkillCatalog | undefined;
+let agentRegistry: AgentRegistry | undefined;
+/** Agent picked from the composer; wins over the persisted session agent. */
+let selectedAgent: string | undefined;
+let mcpManager: McpManager | undefined;
+let mcpTools: ToolSpec[] = [];
 let runtimeGeneration = 0;
 let drainQueueAfterRun = true;
 let knownWorkspaces: string[] = [];
 let localInspection: LocalContextInspection = { ok: false, detail: 'Not checked yet' };
 const pendingApprovals = new Map<string, (approved: boolean) => void>();
-const pendingRunPlans = new Map<string, (phases?: ExecutionPhase[]) => void>();
 const pendingOrchestrationPlans = new Map<string, { plan: OrchestrationPlan; resolve: (plan?: OrchestrationPlan) => void }>();
 const pendingSubagentRetries = new Map<string, (retry: boolean) => void>();
+
+const usageDelta = (current: Usage, baseline: Usage): Usage => {
+  const delta: Usage = {};
+  for (const key of ['inputTokens', 'outputTokens', 'totalTokens', 'reasoningTokens', 'cachedInputTokens'] as const) {
+    if (current[key] !== undefined) {
+      const previous = baseline[key] ?? 0;
+      delta[key] = current[key]! >= previous ? current[key]! - previous : current[key]!;
+    }
+  }
+  return delta;
+};
+
+class ExecutionUsageCollector {
+  readonly record: ExecutionRunUsage;
+  private readonly participants = new Map<string, ExecutionParticipantUsage>();
+  private readonly baselines: UsageLedger;
+  private readonly providers = new Map<string, ProviderKind>();
+  private readonly lastLedgers = new Map<string, UsageLedger>();
+  constructor(run: QueuedRun, baseline: UsageLedger) {
+    this.baselines = structuredClone(baseline);
+    const now = new Date().toISOString();
+    this.record = { id: run.id, objective: run.objective, startedAt: now, finishedAt: now, status: 'completed', totalDurationMs: 0, approvalWaitMs: 0, participants: [] };
+  }
+  addApprovalWait(durationMs: number): void { this.record.approvalWaitMs += Math.max(0, durationMs); }
+  private participant(id: string, label: string, role: ExecutionParticipantUsage['role'], provider: ProviderKind, model?: string): ExecutionParticipantUsage {
+    let value = this.participants.get(id);
+    if (!value) {
+      value = { id, label, role, provider, model: model ?? (provider === 'local' ? config.model.local.model : config.model.cloud.model ?? 'Codex default'), startedAt: new Date().toISOString(), durationMs: 0, requests: 0, toolCalls: 0, failedToolCalls: 0, tokens: {} };
+      this.participants.set(id, value);
+    }
+    return value;
+  }
+  private updateLedger(id: string, label: string, role: ExecutionParticipantUsage['role'], provider: ProviderKind, ledger: UsageLedger, baseline?: UsageLedger): void {
+    const value = this.participant(id, label, role, provider);
+    const previousLedger = this.lastLedgers.get(id) ?? baseline;
+    const currentTokens = provider === 'local' ? ledger.localTokens : ledger.cloudTokens;
+    const previousTokens = previousLedger ? (provider === 'local' ? previousLedger.localTokens : previousLedger.cloudTokens) : {};
+    const tokenIncrement = usageDelta(currentTokens, previousTokens);
+    for (const key of ['inputTokens', 'outputTokens', 'totalTokens', 'reasoningTokens', 'cachedInputTokens'] as const) {
+      if (tokenIncrement[key] !== undefined) value.tokens[key] = (value.tokens[key] ?? 0) + tokenIncrement[key]!;
+    }
+    const requests = provider === 'local' ? ledger.localRequests : ledger.cloudRequests;
+    const previousRequests = previousLedger ? (provider === 'local' ? previousLedger.localRequests : previousLedger.cloudRequests) : 0;
+    value.requests += requests >= previousRequests ? requests - previousRequests : requests;
+    const duration = provider === 'local' ? ledger.localDurationMs : ledger.cloudDurationMs;
+    const previousDuration = previousLedger ? (provider === 'local' ? previousLedger.localDurationMs : previousLedger.cloudDurationMs) : 0;
+    value.modelDurationMs = (value.modelDurationMs ?? 0) + (duration >= previousDuration ? duration - previousDuration : duration);
+    this.lastLedgers.set(id, structuredClone(ledger));
+  }
+  observeAgent(event: AgentEvent, id = 'main', label = 'Agente principal', role: ExecutionParticipantUsage['role'] = 'agent', baseline = this.baselines): void {
+    if (event.type === 'provider-selected') {
+      this.providers.set(id, event.provider);
+      const participant = this.participant(`${id}-${event.provider}`, label, role, event.provider);
+      delete participant.finishedAt;
+    }
+    if (event.type === 'usage-updated') {
+      for (const provider of ['local', 'cloud'] as const) {
+        const requests = provider === 'local' ? event.usage.localRequests : event.usage.cloudRequests;
+        const baseRequests = provider === 'local' ? baseline.localRequests : baseline.cloudRequests;
+        if (requests > baseRequests) this.updateLedger(`${id}-${provider}`, label, role, provider, event.usage, baseline);
+      }
+    }
+    const provider = 'provider' in event ? event.provider : this.providers.get(id) ?? 'local';
+    if (event.type === 'tool-started') this.participant(`${id}-${provider}`, label, role, provider).toolCalls++;
+    if (event.type === 'tool-finished' && !event.result.ok) this.participant(`${id}-${provider}`, label, role, provider).failedToolCalls++;
+    if (event.type === 'run-finished' || event.type === 'error') {
+      for (const item of this.participants.values()) if (item.id.startsWith(`${id}-`) && !item.finishedAt) item.finishedAt = new Date().toISOString();
+    }
+  }
+  observeOrchestration(event: OrchestrationEvent): void {
+    if (event.type === 'planner-finished') {
+      const item = this.participant('planner-local', 'Planificador', 'planner', 'local');
+      item.tokens = event.usage ?? {}; item.requests = event.requests; item.durationMs = event.durationMs; item.modelDurationMs = event.durationMs; item.finishedAt = new Date().toISOString();
+    }
+    if (event.type === 'parallel-agent-updated') this.providers.set(event.agent.id, event.agent.provider);
+    if (event.type === 'parallel-agent-event') {
+      const role = event.agentId === 'orchestrator' ? 'orchestrator' : 'subagent';
+      const label = event.agentId === 'orchestrator' ? 'Integración final' : event.agentId.replace(/^agent-/, 'Subagente · ');
+      const emptyBaseline: UsageLedger = { localRequests: 0, cloudRequests: 0, cloudEscalations: 0, localDurationMs: 0, cloudDurationMs: 0, localTokens: {}, cloudTokens: {}, escalationReasons: [], completed: false };
+      this.observeAgent(event.event, event.agentId, label, role, event.agentId === 'orchestrator' ? this.baselines : emptyBaseline);
+    }
+  }
+  finish(status: ExecutionRunUsage['status']): ExecutionRunUsage {
+    const finished = new Date(); const started = Date.parse(this.record.startedAt);
+    this.record.finishedAt = finished.toISOString(); this.record.status = status; this.record.totalDurationMs = Math.max(0, finished.getTime() - started);
+    for (const item of this.participants.values()) {
+      item.finishedAt ??= this.record.finishedAt;
+      if (item.role !== 'planner') item.durationMs = Math.max(0, Date.parse(item.finishedAt) - Date.parse(item.startedAt));
+    }
+    this.record.participants = [...this.participants.values()];
+    return this.record;
+  }
+}
+
+let activeUsageCollector: ExecutionUsageCollector | undefined;
+const supportedImageTypes = new Set<MessageAttachment['mimeType']>(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const validateImageAttachments = (value: unknown): MessageAttachment[] => {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 4) throw new Error('Attach at most 4 images');
+  let total = 0;
+  return value.map((item, index) => {
+    const attachment = item as Partial<MessageAttachment>;
+    if (typeof attachment.id !== 'string' || typeof attachment.name !== 'string' || typeof attachment.mimeType !== 'string' || typeof attachment.dataUrl !== 'string' || typeof attachment.size !== 'number') throw new Error(`Invalid image attachment ${index + 1}`);
+    if (!supportedImageTypes.has(attachment.mimeType as MessageAttachment['mimeType'])) throw new Error(`Unsupported image type: ${attachment.mimeType}`);
+    const prefix = `data:${attachment.mimeType};base64,`;
+    if (!attachment.dataUrl.startsWith(prefix)) throw new Error(`Invalid image data: ${attachment.name}`);
+    const actualSize = Buffer.from(attachment.dataUrl.slice(prefix.length), 'base64').byteLength;
+    if (actualSize !== attachment.size || actualSize > 8 * 1024 * 1024) throw new Error(`${attachment.name} exceeds the 8 MB image limit or is incomplete`);
+    total += actualSize;
+    if (total > 20 * 1024 * 1024) throw new Error('Attached images exceed the 20 MB total limit');
+    return { id: attachment.id.slice(0, 100), name: path.basename(attachment.name).slice(0, 200), mimeType: attachment.mimeType as MessageAttachment['mimeType'], dataUrl: attachment.dataUrl, size: actualSize };
+  });
+};
 
 app.setAppUserModelId('dev.liminal.desktop');
 
@@ -84,13 +202,16 @@ const send = (event: DesktopEvent): void => {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('liminal:event', event);
 };
 
+// Background shell processes (T3): completion is surfaced as an activity event.
+const backgroundManager = new BackgroundProcessManager({
+  onFinish: (notification) => send({ type: 'background', notification }),
+});
+
 const denyPendingApprovals = (): void => {
   for (const resolve of pendingApprovals.values()) resolve(false);
   pendingApprovals.clear();
 };
 const cancelPendingRunPlans = (): void => {
-  for (const resolve of pendingRunPlans.values()) resolve(undefined);
-  pendingRunPlans.clear();
   for (const pending of pendingOrchestrationPlans.values()) pending.resolve(undefined);
   pendingOrchestrationPlans.clear();
   for (const resolve of pendingSubagentRetries.values()) resolve(false);
@@ -102,6 +223,7 @@ const stopActiveRun = async (drainQueue = false): Promise<void> => {
   activeRun?.abort();
   denyPendingApprovals();
   cancelPendingRunPlans();
+  backgroundManager.cancelAll();
   await activeRunTask;
   drainQueueAfterRun = true;
 };
@@ -119,36 +241,6 @@ const localProvider = (timeoutMs?: number) => new LocalOpenAIProvider({
   timeoutMs: timeoutMs ?? config.model.local.requestTimeoutMs,
   ...(config.logging.providerDebug.enabled ? { debugTrace: { directory: path.resolve(workspace, config.logging.providerDebug.directory) } } : {}),
 });
-
-const proposeExecutionPlan = async (objective: string, signal: AbortSignal): Promise<{ phases: ExecutionPhase[]; reason: string }> => {
-  const started = Date.now();
-  const planner = new LocalOpenAIProvider({ ...config.model.local, enableThinking: false, maxTokens: 1_200, timeoutMs: config.model.local.requestTimeoutMs });
-  const result = await planner.generate({ workspace, signal, messages: [
-    { id: 'routing-system', role: 'system', createdAt: new Date().toISOString(), content: `You route phases of a coding task between two providers. Local Qwen is best for repository inspection, planning, summarization, and routine verification. Cloud Codex is best for complex implementation, difficult debugging, broad refactors, and final code review. Use 2 to 4 concrete sequential phases; avoid unnecessary model switching. Return JSON only: {"reason":"one concise sentence","phases":[{"id":"inspect","label":"short user-facing label","instruction":"specific phase objective","provider":"local|cloud"}]}. Never grant permissions or include markdown.` },
-    { id: 'routing-user', role: 'user', createdAt: new Date().toISOString(), content: `Cloud enabled: ${config.model.cloud.enabled ? 'yes' : 'no'}\nTask:\n${objective}` },
-  ] });
-  if (activeSession) {
-    activeSession.usage.localRequests++;
-    activeSession.usage.localDurationMs += Date.now() - started;
-    if (result.usage?.inputTokens !== undefined) activeSession.usage.localTokens.inputTokens = (activeSession.usage.localTokens.inputTokens ?? 0) + result.usage.inputTokens;
-    if (result.usage?.outputTokens !== undefined) activeSession.usage.localTokens.outputTokens = (activeSession.usage.localTokens.outputTokens ?? 0) + result.usage.outputTokens;
-    if (result.usage?.totalTokens !== undefined) activeSession.usage.localTokens.totalTokens = (activeSession.usage.localTokens.totalTokens ?? 0) + result.usage.totalTokens;
-  }
-  const parsed = parseExecutionPlan(result.content);
-  const cloudAvailable = config.model.cloud.enabled && config.permissions.cloud !== 'deny';
-  return { phases: parsed.phases.map((phase) => cloudAvailable ? phase : { ...phase, provider: 'local' as const }), reason: parsed.reason };
-};
-
-const confirmExecutionPlan = (plan: { phases: ExecutionPhase[]; reason: string }, signal: AbortSignal): Promise<ExecutionPhase[] | undefined> => {
-  const id = randomUUID();
-  send({ type: 'run-plan', id, phases: plan.phases, reason: plan.reason });
-  return new Promise((resolve) => {
-    const finish = (phases?: ExecutionPhase[]) => { signal.removeEventListener('abort', cancel); pendingRunPlans.delete(id); resolve(phases); };
-    const cancel = () => finish(undefined);
-    pendingRunPlans.set(id, finish);
-    signal.addEventListener('abort', cancel, { once: true });
-  });
-};
 
 const confirmOrchestrationPlan = (plan: OrchestrationPlan, signal: AbortSignal): Promise<OrchestrationPlan | undefined> => {
   const id = randomUUID();
@@ -176,12 +268,19 @@ const initialize = async (nextWorkspace: string, selected = true): Promise<void>
     ...(config.model.cloud.model ? { model: config.model.cloud.model } : {}),
   });
   approvals = new RememberingApprovalHandler(new DesktopApprovals());
-  runtimeTools = new ToolRegistry(createDefaultTools(config.context.maxToolOutputCharacters), {
+  skillCatalog = await SkillCatalog.discover(workspace, config.skills);
+  agentRegistry = await AgentRegistry.discover(workspace, config.agents);
+  if (selectedAgent && !agentRegistry.get(selectedAgent)) selectedAgent = undefined;
+  await mcpManager?.disconnect().catch(() => undefined);
+  mcpManager = await McpManager.connect(config.mcp, { maxOutputCharacters: config.context.maxToolOutputCharacters, approvals });
+  mcpTools = config.permissions.mcp === 'deny' ? [] : createMcpTools(mcpManager);
+  runtimeTools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, backgroundManager), createPatchTool(config.context.maxToolOutputCharacters), ...(skillCatalog.size || mcpManager.skills().length ? [createSkillTool(skillCatalog, { manager: mcpManager })] : []), ...mcpTools], {
     read: config.permissions.read,
     write: config.permissions.fileEdits,
     shell: config.permissions.shell,
     git: config.permissions.git,
     cloud: config.permissions.cloud,
+    mcp: config.permissions.mcp,
   }, approvals);
   engine = new AgentEngine({
     config,
@@ -190,7 +289,13 @@ const initialize = async (nextWorkspace: string, selected = true): Promise<void>
     tools: runtimeTools,
     sessions,
     approvals,
-    onEvent: (event: AgentEvent) => { if (generation === runtimeGeneration && event.type !== 'approval-required') send({ type: 'agent', event }); },
+    skills: skillCatalog,
+    mcp: mcpManager,
+    ...(agentRegistry ? { agents: agentRegistry } : {}),
+    onEvent: (event: AgentEvent) => {
+      activeUsageCollector?.observeAgent(event);
+      if (generation === runtimeGeneration && event.type !== 'approval-required') send({ type: 'agent', event });
+    },
   });
   activeSession = undefined;
   if (workspaceSelected) await rememberWorkspace(workspace);
@@ -209,6 +314,9 @@ const snapshot = async (): Promise<DesktopSnapshot> => {
     ...(activeSession ? { activeSession } : {}),
     grantedPermissions: approvals.granted(),
     localHealth: localInspection,
+    mcpServers: mcpManager?.statuses() ?? [],
+    agents: agentRegistry?.list().filter((item) => !item.hidden) ?? [],
+    activeAgent: selectedAgent ?? activeSession?.agent ?? config.default_agent ?? 'build',
     config,
   };
 };
@@ -263,6 +371,8 @@ ipcMain.handle('liminal:session-load', async (_event, value: unknown) => {
   const loaded = await sessions.load(parsed.id);
   if (path.resolve(loaded.workspace) !== workspace) throw new Error('Session belongs to another workspace');
   activeSession = loaded;
+  // Resuming preserves the session's agent; the composer override follows it.
+  selectedAgent = loaded.agent;
   engine.setMode(loaded.mode);
   return snapshot();
 });
@@ -293,13 +403,27 @@ ipcMain.handle('liminal:mode-set', (_event, mode: unknown) => {
   config.model.mode = mode as ModelMode;
   return engine.getMode();
 });
+ipcMain.handle('liminal:agent-select', async (_event, value: unknown) => {
+  if (value !== undefined && value !== null && typeof value !== 'string') throw new Error('Invalid agent selection');
+  const id = typeof value === 'string' && value.trim() ? value.trim() : undefined;
+  if (id && !agentRegistry?.get(id)) throw new Error(`Unknown or disabled agent: ${id}`);
+  selectedAgent = id;
+  // Selecting an agent persists on the session but never changes its model mode.
+  if (activeSession) {
+    if (id) activeSession.agent = id; else delete activeSession.agent;
+    await sessions.save(activeSession);
+  }
+  return snapshot();
+});
 const launchRun = (run: QueuedRun, fromQueue = false): void => {
   const generation = runtimeGeneration;
+  const usageCollector = new ExecutionUsageCollector(run, activeSession!.usage);
+  activeUsageCollector = usageCollector;
+  let runStatus: ExecutionRunUsage['status'] = 'completed';
   activeRun = new AbortController();
   send({ type: 'run-state', running: true });
   if (fromQueue) send({ type: 'queued-run-started', run });
   activeRunTask = (async () => {
-    let phases: ExecutionPhase[] | undefined;
     let preparedPlan: OrchestrationPlan | undefined;
     let preparedOrchestrator: MultiAgentOrchestrator | undefined;
     const complex = needsModelPlan(run.objective, run.task);
@@ -308,36 +432,34 @@ const launchRun = (run: QueuedRun, fromQueue = false): void => {
       const planner = new LocalOpenAIProvider({ ...config.model.local, enableThinking: true, timeoutMs: config.model.local.requestTimeoutMs });
       return new MultiAgentOrchestrator({
         config, local: localProvider(), planner, cloud, approvals, parentSessions: sessions,
+        ...(agentRegistry ? { agents: agentRegistry } : {}),
+        ...(skillCatalog ? { skills: skillCatalog } : {}),
+        ...(mcpManager ? { mcpManager } : {}),
+        ...(mcpTools.length ? { mcpTools } : {}),
         ...(localInspection.parallelSlots ? { detectedLocalSlots: localInspection.parallelSlots } : {}),
         retryFailedTask: (task, report) => {
           const id = randomUUID();
           send({ type: 'subagent-retry', id, taskId: task.id, title: task.title, error: report.summary });
           return new Promise((resolve) => pendingSubagentRetries.set(id, resolve));
         },
-        onEvent: (event) => { if (generation === runtimeGeneration) send({ type: 'orchestration', event }); },
+        onEvent: (event) => {
+          usageCollector.observeOrchestration(event);
+          if (generation === runtimeGeneration) send({ type: 'orchestration', event });
+        },
       });
     };
     if (engine.getMode() === 'auto' && complex && config.orchestration.enabled) {
       preparedOrchestrator = createOrchestrator();
-      try { preparedPlan = await preparedOrchestrator.prepare(run.objective, workspace, activeRun!.signal); }
+      try { preparedPlan = await preparedOrchestrator.prepare(run.objective, workspace, activeRun!.signal, run.attachments); }
       catch (error) {
         if (error instanceof Error && error.name === 'AbortError') throw error;
         throw new Error(`Qwen could not prepare the subagent plan. ${error instanceof Error ? error.message : String(error)}`);
       }
+      const approvalStarted = Date.now();
       preparedPlan = await confirmOrchestrationPlan(preparedPlan, activeRun!.signal);
+      usageCollector.addApprovalWait(Date.now() - approvalStarted);
       if (!preparedPlan) {
-        if (activeSession && !activeSession.messages.length && !(activeSession.queuedRuns?.length)) { await sessions.delete(activeSession.id).catch(() => undefined); activeSession = undefined; }
-        send({ type: 'run-plan-cancelled' }); return;
-      }
-    } else if (engine.getMode() === 'auto' && complex) {
-      let proposed: { phases: ExecutionPhase[]; reason: string };
-      try { proposed = await proposeExecutionPlan(run.objective, activeRun!.signal); }
-      catch (error) {
-        if (error instanceof Error && error.name === 'AbortError') throw error;
-        throw new Error(`Qwen could not prepare the execution plan. ${error instanceof Error ? error.message : String(error)}`);
-      }
-      phases = await confirmExecutionPlan(proposed, activeRun!.signal);
-      if (!phases) {
+        runStatus = 'cancelled';
         if (activeSession && !activeSession.messages.length && !(activeSession.queuedRuns?.length)) { await sessions.delete(activeSession.id).catch(() => undefined); activeSession = undefined; }
         send({ type: 'run-plan-cancelled' }); return;
       }
@@ -350,38 +472,31 @@ const launchRun = (run: QueuedRun, fromQueue = false): void => {
     const useSubagents = config.orchestration.enabled && engine.getMode() === 'local' && complex;
     if (useSubagents) {
       const orchestrator = createOrchestrator();
-      const result = await orchestrator.run(run.objective, workspace, activeSession!, activeRun!.signal);
+      const result = await orchestrator.run(run.objective, workspace, activeSession!, activeRun!.signal, run.attachments);
       activeSession = result.session;
       return;
     }
-    if (!phases) {
-      const result = await engine.run(run.objective, { session: activeSession!, workspace, signal: activeRun!.signal, ...(run.task ? { task: run.task } : {}) });
-      activeSession = result.session;
-      return;
-    }
-    const blocks = groupExecutionPhases(phases);
-    for (let index = 0; index < blocks.length; index++) {
-      const block = blocks[index]!;
-      if (activeRun!.signal.aborted) throw new DOMException('Agent run cancelled', 'AbortError');
-      const visiblePhase: ExecutionPhase = { id: `block-${index + 1}`, label: block.label, instruction: block.instruction, provider: block.provider };
-      send({ type: 'phase-started', phase: visiblePhase, index, total: blocks.length });
-      const result = await engine.run(run.objective, {
-        session: activeSession!, workspace, signal: activeRun!.signal, provider: block.provider,
-        recordObjective: index === 0, phase: { label: block.label, instruction: block.instruction },
-        ...(run.task ? { task: run.task } : {}),
-      });
-      activeSession = result.session;
-    }
+    const result = await engine.run(run.objective, { session: activeSession!, workspace, signal: activeRun!.signal, ...(run.task ? { task: run.task } : {}), ...(run.attachments?.length ? { attachments: run.attachments } : {}), ...(selectedAgent ? { agent: selectedAgent } : {}) });
+    activeSession = result.session;
   })()
     .then(() => { if (generation === runtimeGeneration && activeSession) send({ type: 'session', session: activeSession }); })
     .catch(async (error) => {
       if (generation !== runtimeGeneration) return;
-      if (error instanceof Error && error.name === 'AbortError') { send({ type: 'run-plan-cancelled' }); return; }
+      if (error instanceof Error && error.name === 'AbortError') { runStatus = 'cancelled'; send({ type: 'run-plan-cancelled' }); return; }
+      runStatus = 'failed';
       if (activeSession && !activeSession.messages.length && !(activeSession.queuedRuns?.length)) { await sessions.delete(activeSession.id).catch(() => undefined); activeSession = undefined; }
       send({ type: 'agent', event: { type: 'error', message: error instanceof Error ? error.message : String(error), recoverable: true } });
     })
     .finally(async () => {
       if (generation !== runtimeGeneration) return;
+      if (activeSession) {
+        activeSession.executionRuns ??= [];
+        activeSession.executionRuns.push(usageCollector.finish(runStatus));
+        if (activeSession.executionRuns.length > 100) activeSession.executionRuns.splice(0, activeSession.executionRuns.length - 100);
+        await sessions.save(activeSession);
+        send({ type: 'session', session: activeSession });
+      }
+      if (activeUsageCollector === usageCollector) activeUsageCollector = undefined;
       activeRun = undefined; activeRunTask = undefined;
       const next = drainQueueAfterRun ? activeSession?.queuedRuns?.shift() : undefined;
       if (next && activeSession) {
@@ -393,10 +508,12 @@ const launchRun = (run: QueuedRun, fromQueue = false): void => {
 };
 ipcMain.handle('liminal:run-start', async (_event, value: unknown) => {
   if (!workspaceSelected) throw new Error('Choose a project before starting a run');
-  const parsed = value as { objective?: unknown; task?: unknown };
-  if (typeof parsed?.objective !== 'string' || !parsed.objective.trim()) throw new Error('Write an instruction first');
+  const parsed = value as { objective?: unknown; task?: unknown; attachments?: unknown };
+  if ((typeof parsed?.objective !== 'string' || !parsed.objective.trim()) && !(Array.isArray(parsed?.attachments) && parsed.attachments.length)) throw new Error('Write an instruction or attach an image first');
   if (parsed.task !== undefined && typeof parsed.task !== 'string') throw new Error('Invalid task profile');
-  const run: QueuedRun = { id: randomUUID(), objective: parsed.objective.trim(), ...(parsed.task ? { task: parsed.task } : {}), createdAt: new Date().toISOString() };
+  const attachments = validateImageAttachments(parsed.attachments);
+  const objective = typeof parsed.objective === 'string' && parsed.objective.trim() ? parsed.objective.trim() : 'Inspect the attached image and respond appropriately.';
+  const run: QueuedRun = { id: randomUUID(), objective, ...(parsed.task ? { task: parsed.task } : {}), ...(attachments.length ? { attachments } : {}), createdAt: new Date().toISOString() };
   if (!activeSession) activeSession = await sessions.create(workspace, engine.getMode(), run.objective.slice(0, 80));
   if (activeRun) {
     activeSession.queuedRuns ??= [];
@@ -420,23 +537,6 @@ ipcMain.handle('liminal:approval-resolve', (_event, value: unknown) => {
   if (typeof parsed?.id !== 'string' || typeof parsed.approved !== 'boolean') throw new Error('Invalid approval decision');
   pendingApprovals.get(parsed.id)?.(parsed.approved);
   pendingApprovals.delete(parsed.id);
-});
-ipcMain.handle('liminal:run-plan-resolve', (_event, value: unknown) => {
-  const parsed = value as { id?: unknown; phases?: unknown };
-  if (typeof parsed?.id !== 'string') throw new Error('Invalid plan decision');
-  const resolve = pendingRunPlans.get(parsed.id);
-  if (!resolve) return;
-  if (parsed.phases === undefined) { resolve(undefined); return; }
-  if (!Array.isArray(parsed.phases)) throw new Error('Invalid execution plan');
-  const phases = parsed.phases.map((phase, index) => {
-    const item = phase as ExecutionPhase;
-    if (typeof item.id !== 'string' || typeof item.label !== 'string' || typeof item.instruction !== 'string' || (item.provider !== 'local' && item.provider !== 'cloud')) throw new Error(`Invalid execution phase ${index + 1}`);
-    if (item.provider === 'cloud' && (!config.model.cloud.enabled || config.permissions.cloud === 'deny')) throw new Error('Codex is disabled or denied in settings');
-    return { id: item.id.slice(0, 40), label: item.label.slice(0, 100), instruction: item.instruction.slice(0, 800), provider: item.provider };
-  });
-  if (phases.length < 2 || phases.length > 4) throw new Error('Execution plan must contain 2 to 4 phases');
-  if (phases.some((phase) => phase.provider === 'cloud')) approvals.grant('cloud');
-  resolve(phases);
 });
 ipcMain.handle('liminal:orchestration-plan-resolve', (_event, value: unknown) => {
   const parsed = value as { id?: unknown; providers?: unknown };
@@ -471,6 +571,12 @@ ipcMain.handle('liminal:local-test', async (_event, value: unknown) => {
   if (typeof settings?.baseUrl !== 'string' || typeof settings.model !== 'string' || !settings.model.trim()) throw new Error('Endpoint and model are required');
   new URL(settings.baseUrl);
   return new LocalOpenAIProvider({ ...config.model.local, baseUrl: settings.baseUrl, model: settings.model, timeoutMs: 5_000 }).inspectContext(AbortSignal.timeout(5_000));
+});
+ipcMain.handle('liminal:local-models', async (_event, value: unknown) => {
+  const settings = value as { baseUrl?: unknown };
+  if (typeof settings?.baseUrl !== 'string') throw new Error('Endpoint is required');
+  new URL(settings.baseUrl);
+  return new LocalOpenAIProvider({ ...config.model.local, baseUrl: settings.baseUrl, timeoutMs: 5_000 }).listModels(AbortSignal.timeout(5_000));
 });
 ipcMain.handle('liminal:workspace-inspect', async () => {
   if (!workspaceSelected) throw new Error('Choose a project before inspecting files');
@@ -516,4 +622,5 @@ app.on('before-quit', () => {
   drainQueueAfterRun = false;
   activeRun?.abort();
   denyPendingApprovals();
+  void mcpManager?.disconnect().catch(() => undefined);
 });

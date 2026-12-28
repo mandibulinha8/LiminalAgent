@@ -1,4 +1,4 @@
-import type { AgentEvent, ExecutionPhase, Message, ModelMode, OrchestrationEvent, ParallelAgentState, ProviderKind, ToolResult, UsageLedger } from '@liminal/shared';
+import type { AgentEvent, ExecutionPhase, ExecutionRunUsage, Message, MessageAttachment, ModelMode, OrchestrationEvent, ParallelAgentState, ProviderKind, ToolResult, UsageLedger } from '@liminal/shared';
 import type { LiminalConfig } from '@liminal/config';
 import type { DesktopSnapshot, SessionSummary, WorkspaceInspection } from './contracts.js';
 
@@ -23,10 +23,12 @@ let allSessionsCache: SessionSummary[] = [];
 let projectsCache: DesktopSnapshot['projects'] = [];
 let currentWorkspace = '';
 let sidebarScope: 'project' | 'chats' = 'project';
-let lastRun: { objective: string; task?: string } | undefined;
+let lastRun: { objective: string; task?: string; attachments?: MessageAttachment[] } | undefined;
+let pendingAttachments: MessageAttachment[] = [];
 let workspaceReady = false;
 let currentConfig: LiminalConfig;
 let currentUsage: UsageLedger | undefined;
+let currentExecutionRuns: ExecutionRunUsage[] = [];
 let currentLocalHealth: DesktopSnapshot['localHealth'] = { ok: false };
 let inspection: WorkspaceInspection | undefined;
 let autoFollow = true;
@@ -41,6 +43,8 @@ const pendingAgentRetries = new Map<string, { id: string; error: string }>();
 let agentBoard: HTMLDetailsElement | undefined;
 let plannerBlock: HTMLDetailsElement | undefined;
 let plannerReasoning = '';
+let agentBoardRenderTimer: ReturnType<typeof setTimeout> | undefined;
+const MAX_LIVE_TRACE_CHARACTERS = 24_000;
 
 const ensurePlannerBlock = () => {
   if (plannerBlock?.isConnected) return plannerBlock;
@@ -61,10 +65,28 @@ const ensureAgentBoard = () => {
 const pushAgentTrace = (agentId: string, entry: AgentTraceEntry, append = false) => {
   const trace = parallelAgentTraces.get(agentId) ?? [];
   const last = trace.at(-1);
-  if (append && last?.kind === entry.kind && last.title === entry.title) last.detail += entry.detail;
+  if (append && last?.kind === entry.kind && last.title === entry.title) {
+    last.detail += entry.detail;
+    if (last.detail.length > MAX_LIVE_TRACE_CHARACTERS) last.detail = `[...contenido anterior oculto en la vista en vivo...]\n${last.detail.slice(-MAX_LIVE_TRACE_CHARACTERS)}`;
+  }
   else trace.push(entry);
   if (trace.length > 120) trace.splice(0, trace.length - 120);
   parallelAgentTraces.set(agentId, trace);
+};
+
+const scheduleAgentBoardRender = (immediate = false) => {
+  if (immediate) {
+    if (agentBoardRenderTimer) clearTimeout(agentBoardRenderTimer);
+    agentBoardRenderTimer = undefined; renderAgentBoard(); return;
+  }
+  if (agentBoardRenderTimer) return;
+  // Streaming providers can emit many tiny deltas per second. Rebuilding every
+  // agent column for each delta blocks Chromium's renderer while the run itself
+  // continues in the main process. Coalesce those deltas into a modest UI rate.
+  agentBoardRenderTimer = setTimeout(() => {
+    agentBoardRenderTimer = undefined;
+    renderAgentBoard();
+  }, 120);
 };
 
 const renderAgentBoard = () => {
@@ -76,8 +98,11 @@ const renderAgentBoard = () => {
     const trace = column.querySelector<HTMLElement>('.agent-trace'); const id = column.dataset.agent;
     if (trace && id) traceScroll.set(id, { top: trace.scrollTop, follow: trace.scrollHeight - trace.scrollTop - trace.clientHeight < 24 });
   });
-  const active = agents.filter((agent) => agent.status === 'running' || agent.status === 'ready').length;
-  board.querySelector<HTMLElement>('#agent-board-summary')!.textContent = `${active} activos · ${agents.length} agentes`;
+  const workers = agents.filter((agent) => agent.kind === 'subagent');
+  const activeWorkers = workers.filter((agent) => agent.status === 'running' || agent.status === 'ready').length;
+  const coordinator = agents.find((agent) => agent.kind === 'orchestrator');
+  const coordinatorLabel = coordinator?.status === 'running' ? 'integrando' : coordinator?.status === 'completed' ? 'completado' : 'en espera';
+  board.querySelector<HTMLElement>('#agent-board-summary')!.textContent = `${activeWorkers} workers activos · coordinador ${coordinatorLabel}`;
   board.querySelector<HTMLElement>('#agent-columns')!.innerHTML = agents.map((agent) => {
     const tokenSum = (agent.usage.inputTokens ?? 0) + (agent.usage.outputTokens ?? 0);
     const tokens = agent.usage.totalTokens ?? (tokenSum || undefined);
@@ -85,7 +110,8 @@ const renderAgentBoard = () => {
     const activity = trace.length ? trace.map((entry) => `<div class="agent-trace-entry ${entry.kind}" data-status="${entry.status ?? ''}"><span class="trace-dot"></span><div><strong>${escapeHtml(entry.title)}</strong>${entry.detail ? entry.kind === 'tool' ? `<details><summary>Ver detalles</summary><pre>${escapeHtml(entry.detail)}</pre></details>` : `<p>${renderMarkdown(entry.detail)}</p>` : ''}</div></div>`).join('') : '<p class="agent-trace-empty">La actividad aparecerá aquí cuando empiece.</p>';
     const retry = agent.taskId ? pendingAgentRetries.get(agent.taskId) : undefined;
     const retryActions = retry ? `<div class="agent-retry"><p>${escapeHtml(retry.error)}</p><div><button type="button" data-subagent-retry="${escapeHtml(retry.id)}">Reintentar agente</button><button type="button" data-subagent-stop="${escapeHtml(retry.id)}">Detener ejecución</button></div></div>` : '';
-    return `<article class="agent-column" data-agent="${escapeHtml(agent.id)}" data-status="${agent.status}"><header><strong>${escapeHtml(agent.kind === 'orchestrator' ? 'Orquestador' : agent.id.replace(/^agent-/, ''))}</strong><span class="agent-model ${agent.provider}">${agent.provider === 'local' ? 'Local · Qwen' : 'Cloud · Codex'}</span></header><p class="agent-task">${escapeHtml(agent.taskLabel)}</p><p class="agent-progress">${escapeHtml(agent.progress ?? 'En espera')}</p><div class="agent-trace" aria-label="Actividad de ${escapeHtml(agent.taskLabel)}">${activity}</div>${retryActions}<div class="agent-metrics"><span class="agent-status">${escapeHtml(agent.status)}</span><span>${tokens?.toLocaleString() ?? 'No reportados'} tokens</span></div></article>`;
+    const headerLabel = agent.kind === 'orchestrator' ? 'Orquestador' : agent.id.startsWith('delegated-') ? 'Subagente delegado' : agent.id.replace(/^agent-/, '');
+    return `<article class="agent-column" data-agent="${escapeHtml(agent.id)}" data-status="${agent.status}"><header><strong>${escapeHtml(headerLabel)}</strong><span class="agent-model ${agent.provider}">${agent.provider === 'local' ? 'Local · Qwen' : 'Cloud · Codex'}</span></header><p class="agent-task">${escapeHtml(agent.taskLabel)}</p><p class="agent-progress">${escapeHtml(agent.progress ?? 'En espera')}</p><div class="agent-trace" aria-label="Actividad de ${escapeHtml(agent.taskLabel)}">${activity}</div>${retryActions}<div class="agent-metrics"><span class="agent-status">${escapeHtml(agent.status)}</span><span>${tokens?.toLocaleString() ?? 'No reportados'} tokens</span></div></article>`;
   }).join('');
   board.querySelectorAll<HTMLElement>('.agent-column').forEach((column) => {
     const trace = column.querySelector<HTMLElement>('.agent-trace'); const state = column.dataset.agent ? traceScroll.get(column.dataset.agent) : undefined;
@@ -121,10 +147,13 @@ const handleOrchestrationEvent = (event: OrchestrationEvent) => {
   if (event.type === 'orchestration-planned') {
     parallelAgents.clear(); parallelAgentTraces.clear(); pendingAgentRetries.clear(); agentBoard?.remove(); agentBoard = undefined;
     addActivity('Parallel plan created', `${event.tasks.length} tasks · concurrency ${event.concurrency}\n${event.planPath}`, 'ok', 'local');
-    for (const task of event.tasks) parallelAgents.set(`agent-${task.id}`, { id: `agent-${task.id}`, kind: 'subagent', provider: task.provider, model: task.provider === 'local' ? currentConfig.model.local.model : currentConfig.model.cloud.model ?? 'Codex default', taskId: task.id, taskLabel: task.title, status: task.status, progress: task.dependencies.length ? `Waiting for ${task.dependencies.join(', ')}` : 'Queued', usage: {} });
-    renderAgentBoard(); return;
+    for (const task of event.tasks) {
+      const waits = (task.dependencyDetails ?? []).map((detail) => `${detail.taskId}: ${detail.requiredArtifact ?? detail.reason}`).join('; ');
+      parallelAgents.set(`agent-${task.id}`, { id: `agent-${task.id}`, kind: 'subagent', provider: task.provider, model: task.provider === 'local' ? currentConfig.model.local.model : currentConfig.model.cloud.model ?? 'Codex default', taskId: task.id, taskLabel: task.title, status: task.status, progress: task.dependencies.length ? `Waiting for ${waits || task.dependencies.join(', ')}` : 'Ready to run in parallel', usage: {} });
+    }
+    scheduleAgentBoardRender(true); return;
   }
-  if (event.type === 'parallel-agent-updated') { parallelAgents.set(event.agent.id, event.agent); renderAgentBoard(); return; }
+  if (event.type === 'parallel-agent-updated') { parallelAgents.set(event.agent.id, event.agent); scheduleAgentBoardRender(); return; }
   if (event.type === 'parallel-agent-event') {
     const current = parallelAgents.get(event.agentId);
     if (current) {
@@ -132,7 +161,7 @@ const handleOrchestrationEvent = (event: OrchestrationEvent) => {
       if (event.event.type === 'tool-started') progress = `Running ${event.event.name}`;
       if (event.event.type === 'iteration-completed' && event.event.message.trim()) progress = event.event.message.trim().slice(0, 180);
       if (event.event.type === 'provider-selected') progress = event.event.reason;
-      parallelAgents.set(event.agentId, { ...current, ...(progress ? { progress } : {}) }); renderAgentBoard();
+      parallelAgents.set(event.agentId, { ...current, ...(progress ? { progress } : {}) });
     }
     if (event.event.type === 'reasoning-delta') pushAgentTrace(event.agentId, { kind: 'reasoning', title: 'Pensando', detail: event.event.delta }, true);
     if (event.event.type === 'text-delta') pushAgentTrace(event.agentId, { kind: 'message', title: current?.provider === 'cloud' ? 'Codex' : 'Qwen', detail: event.event.delta }, true);
@@ -141,14 +170,14 @@ const handleOrchestrationEvent = (event: OrchestrationEvent) => {
     if (event.event.type === 'tool-started') pushAgentTrace(event.agentId, { kind: 'tool', title: `Ejecutando ${event.event.name}`, detail: `Input\n${JSON.stringify(event.event.input, null, 2)}`, status: 'running' });
     if (event.event.type === 'tool-finished') pushAgentTrace(event.agentId, { kind: 'tool', title: `${event.event.name} ${event.event.result.ok ? 'completado' : 'falló'}`, detail: `Input\n${JSON.stringify(event.event.input, null, 2)}\n\nOutput\n${event.event.result.output}`, status: event.event.result.ok ? 'ok' : 'error' });
     if (event.event.type === 'iteration-completed' && event.event.message.trim()) pushAgentTrace(event.agentId, { kind: 'message', title: current?.provider === 'cloud' ? 'Codex' : 'Qwen', detail: event.event.message.trim() });
-    renderAgentBoard();
+    scheduleAgentBoardRender(event.event.type === 'tool-finished');
     if (event.event.type === 'tool-finished') addActivity(`${event.agentId}: ${event.event.name} ${event.event.result.ok ? 'completed' : 'failed'}`, event.event.result.output, event.event.result.ok ? 'ok' : 'error', current?.provider);
     return;
   }
   if (event.type === 'integration-started') { addActivity('Final integration started', 'The orchestrator is validating contracts and the combined result.', 'tool', 'local'); return; }
   if (event.type === 'orchestration-finished') {
     assistant ??= addMessage('assistant'); assistant.classList.remove('assistant-pending'); assistantText = event.result; assistant.innerHTML = renderMarkdown(event.result);
-    addActivity('Parallel run complete', `${event.reports.length} worker reports integrated`, 'ok', 'local'); renderAgentBoard(); if (agentBoard) agentBoard.open = false;
+    addActivity('Parallel run complete', `${event.reports.length} worker reports integrated`, 'ok', 'local'); scheduleAgentBoardRender(true); if (agentBoard) agentBoard.open = false;
   }
 };
 
@@ -157,6 +186,7 @@ const setRunning = (value: boolean) => {
   $('#run-status').textContent = running ? 'Running' : 'Ready';
   prompt.disabled = !workspaceReady;
   sendButton.disabled = !workspaceReady;
+  $<HTMLButtonElement>('#attach-image').disabled = !workspaceReady;
   cancelButton.hidden = !running;
   document.querySelectorAll<HTMLButtonElement>('[data-retry-run],[data-retry-cloud]').forEach((button) => { button.disabled = running; });
 };
@@ -164,7 +194,7 @@ const renderQueue = () => {
   messages.querySelectorAll('.queued-message').forEach((element) => element.remove());
   for (const run of queuedRuns ?? []) {
     const element = document.createElement('section'); element.className = 'queued-message'; element.dataset.queuedRun = run.id;
-    element.innerHTML = `<div><span>${escapeHtml(run.objective)}</span><small>En cola</small></div><button type="button" data-remove-queued="${run.id}" aria-label="Remove queued message"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>`;
+    element.innerHTML = `<div><span>${escapeHtml(run.objective)}</span><small>En cola${run.attachments?.length ? ` · ${run.attachments.length} ${run.attachments.length === 1 ? 'imagen' : 'imágenes'}` : ''}</small></div><button type="button" data-remove-queued="${run.id}" aria-label="Remove queued message"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>`;
     messages.append(element);
   }
   scrollEnd();
@@ -181,15 +211,44 @@ const escapeHtml = (value: string): string => value.replace(/[&<>'"]/g, (charact
 const renderMarkdown = (value: string): string => {
   const escaped = escapeHtml(value);
   return escaped
-    .replace(/```([\w-]*)\n([\s\S]*?)```/g, '<pre class="message-code"><code>$2</code></pre>')
+    .replace(/```([\w-]*)\n([\s\S]*?)```/g, (_match, _language: string, code: string) => `<div class="code-bubble"><button class="code-copy" type="button" aria-label="Copy code" title="Copy code"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg><span>Copy</span></button><pre class="message-code"><code>${code}</code></pre></div>`)
     .replace(/`([^`\n]+)`/g, '<code class="inline-code">$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/^### (.+)$/gm, '<h3>$1</h3>')
     .replace(/^## (.+)$/gm, '<h2>$1</h2>')
     .replace(/\n/g, '<br>');
 };
+const copyText = async (text: string): Promise<boolean> => {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* fall through to the legacy path */ }
+  try {
+    const area = document.createElement('textarea');
+    area.value = text; area.style.position = 'fixed'; area.style.opacity = '0';
+    document.body.append(area); area.select();
+    const copied = document.execCommand('copy');
+    area.remove();
+    return copied;
+  } catch { return false; }
+};
 const scrollEnd = () => { if (autoFollow) requestAnimationFrame(() => { messages.scrollTop = messages.scrollHeight; }); };
 const resizePrompt = () => { prompt.style.height = 'auto'; prompt.style.height = `${Math.min(prompt.scrollHeight, 170)}px`; };
+const renderPendingAttachments = () => {
+  const root = $('#composer-attachments'); root.hidden = pendingAttachments.length === 0;
+  root.innerHTML = pendingAttachments.map((attachment) => `<figure class="composer-attachment" title="${escapeHtml(attachment.name)}"><img src="${attachment.dataUrl}" alt=""/><button type="button" data-remove-attachment="${escapeHtml(attachment.id)}" aria-label="Quitar ${escapeHtml(attachment.name)}"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></figure>`).join('');
+};
+const fileDataUrl = (file: File): Promise<string> => new Promise((resolve, reject) => {
+  const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = () => reject(reader.error ?? new Error('No se pudo leer la imagen')); reader.readAsDataURL(file);
+});
+const addImageFiles = async (files: FileList): Promise<void> => {
+  const supported = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+  for (const file of [...files]) {
+    if (pendingAttachments.length >= 4) { addActivity('No se añadió la imagen', 'Puedes adjuntar un máximo de 4 imágenes.', 'error'); break; }
+    if (!supported.has(file.type)) { addActivity('Formato no compatible', `${file.name}: usa JPEG, PNG, WebP o GIF.`, 'error'); continue; }
+    if (file.size > 8 * 1024 * 1024) { addActivity('Imagen demasiado grande', `${file.name} supera el límite de 8 MB.`, 'error'); continue; }
+    if (pendingAttachments.reduce((total, item) => total + item.size, 0) + file.size > 20 * 1024 * 1024) { addActivity('Adjuntos demasiado grandes', 'El total de imágenes no puede superar 20 MB.', 'error'); break; }
+    pendingAttachments.push({ id: crypto.randomUUID(), name: file.name, mimeType: file.type as MessageAttachment['mimeType'], dataUrl: await fileDataUrl(file), size: file.size });
+  }
+  renderPendingAttachments();
+};
 const formatDuration = (milliseconds: number) => {
   const amount = milliseconds < 60_000 ? Math.max(1, Math.round(milliseconds / 1000)) : Math.max(1, Math.round(milliseconds / 60_000));
   const unit = milliseconds < 60_000 ? (amount === 1 ? 'segundo' : 'segundos') : (amount === 1 ? 'minuto' : 'minutos');
@@ -219,10 +278,22 @@ const createEmpty = (): HTMLElement => {
   wireSuggestions(section); return section;
 };
 
-const addMessage = (role: 'user' | 'assistant', content = '', id?: string): HTMLElement => {
+const addMessage = (role: 'user' | 'assistant', content = '', id?: string, attachments: MessageAttachment[] = []): HTMLElement => {
   document.querySelector('#empty-state')?.remove();
   const element = document.createElement('div'); element.className = `message ${role}`;
-  if (role === 'assistant') element.innerHTML = renderMarkdown(content); else element.textContent = content;
+  if (role === 'assistant') element.innerHTML = renderMarkdown(content);
+  else {
+    const copy = document.createElement('div'); copy.className = 'message-copy'; copy.textContent = content; element.append(copy);
+    if (attachments.length) {
+      const gallery = document.createElement('div'); gallery.className = 'message-images';
+      for (const attachment of attachments) {
+        const figure = document.createElement('figure'); const image = document.createElement('img'); const caption = document.createElement('figcaption');
+        image.src = attachment.dataUrl; image.alt = attachment.name; caption.textContent = attachment.name;
+        figure.append(image, caption); gallery.append(figure);
+      }
+      element.append(gallery);
+    }
+  }
   if (id) {
     element.dataset.messageId = id;
     const remove = document.createElement('button');
@@ -319,6 +390,7 @@ const addToolBlock = (name: string, input: unknown, result: ToolResult) => {
 const renderMessages = (rows: Message[]) => {
   messages.innerHTML = '';
   assistant = undefined; assistantText = ''; codexProgressSteps = []; codexStarted = 0;
+  reasoningLive = undefined; reasoningText = ''; reasoningStarted = 0;
   const calls = new Map(rows.flatMap((row) => row.toolCalls ?? []).map((call) => [call.id, call]));
   const visible = rows.filter((row) => row.role === 'user' || (row.role === 'assistant' && row.content.trim()) || row.role === 'tool' || row.metadata?.['kind'] === 'memory-update' || row.metadata?.['kind'] === 'conceptual-design' || row.metadata?.['kind'] === 'provider-progress');
   if (!visible.length) messages.append(createEmpty());
@@ -334,7 +406,7 @@ const renderMessages = (rows: Message[]) => {
       try { input = JSON.parse(call?.arguments ?? '{}'); } catch { input = call?.arguments ?? ''; }
       addToolBlock(call?.name ?? 'tool', input, result);
     }
-    else addMessage(row.role === 'user' ? 'user' : 'assistant', row.content, row.id);
+    else addMessage(row.role === 'user' ? 'user' : 'assistant', row.content, row.id, row.attachments);
   }
   scrollEnd();
 };
@@ -399,13 +471,54 @@ const addActivity = (title: string, detail = '', kind = '', provider = activeAct
 
 const renderUsage = (usage?: UsageLedger) => {
   currentUsage = usage;
-  $('#usage-content').innerHTML = usage ? `<dl class="usage-grid"><div><dt>Local requests</dt><dd>${usage.localRequests}</dd></div><div><dt>Cloud requests</dt><dd>${usage.cloudRequests}</dd></div><div><dt>Cloud escalations</dt><dd>${usage.cloudEscalations}</dd></div><div><dt>Local tokens</dt><dd>${usage.localTokens.totalTokens?.toLocaleString() ?? 'Not reported'}</dd></div><div><dt>Cloud tokens</dt><dd>${usage.cloudTokens.totalTokens?.toLocaleString() ?? 'Not reported'}</dd></div><div><dt>Status</dt><dd>${usage.completed ? 'Completed' : 'In progress'}</dd></div></dl>` : '<div class="panel-loading">Start a conversation to see usage reported by each provider.</div>';
+  if (!usage) { $('#usage-content').innerHTML = '<div class="panel-loading">Start a conversation to see usage reported by each provider.</div>'; return; }
+  const sum = (run: ExecutionRunUsage, key: 'inputTokens' | 'outputTokens' | 'reasoningTokens' | 'cachedInputTokens'): number | undefined => {
+    const values = run.participants.map((item) => item.tokens[key]).filter((value): value is number => value !== undefined);
+    return values.length ? values.reduce((total, value) => total + value, 0) : undefined;
+  };
+  const runs = [...currentExecutionRuns].reverse().map((run) => {
+    const requests = run.participants.reduce((total, item) => total + item.requests, 0);
+    const tools = run.participants.reduce((total, item) => total + item.toolCalls, 0);
+    const input = sum(run, 'inputTokens'); const output = sum(run, 'outputTokens'); const reasoning = sum(run, 'reasoningTokens'); const cached = sum(run, 'cachedInputTokens');
+    const workers = run.participants.filter((item) => item.role === 'subagent' && item.finishedAt);
+    const overlapMs = workers.length >= 2 ? Math.max(0, Math.min(...workers.map((item) => Date.parse(item.finishedAt!))) - Math.max(...workers.map((item) => Date.parse(item.startedAt)))) : undefined;
+    const workerSpanMs = workers.length >= 2 ? Math.max(...workers.map((item) => Date.parse(item.finishedAt!))) - Math.min(...workers.map((item) => Date.parse(item.startedAt))) : undefined;
+    const overlap = overlapMs !== undefined && workerSpanMs && workerSpanMs > 0 ? `${Math.round(overlapMs / workerSpanMs * 100)}% · ${formatDuration(overlapMs)}` : undefined;
+    const participants = run.participants.map((item) => `<tr><td><span class="usage-provider ${item.provider}">${item.provider === 'local' ? 'Local' : 'Cloud'}</span>${escapeHtml(item.label)}</td><td>${formatDuration(item.durationMs)}</td><td>${item.modelDurationMs === undefined ? '—' : formatDuration(item.modelDurationMs)}</td><td>${item.tokens.inputTokens?.toLocaleString() ?? '—'}</td><td>${item.tokens.reasoningTokens?.toLocaleString() ?? '—'}</td><td>${item.tokens.outputTokens?.toLocaleString() ?? '—'}</td><td>${item.requests}</td><td>${item.toolCalls}${item.failedToolCalls ? ` · ${item.failedToolCalls} fallos` : ''}</td></tr>`).join('');
+    return `<details class="execution-usage"><summary><span><strong>${run.status === 'completed' ? 'Ejecución completada' : run.status === 'cancelled' ? 'Ejecución cancelada' : 'Ejecución fallida'}</strong><small>${new Date(run.startedAt).toLocaleString()}</small></span><b>${formatDuration(run.totalDurationMs)}</b></summary><div class="execution-totals"><span>Entrada <b>${input?.toLocaleString() ?? 'No reportada'}</b></span><span>Generados <b>${output?.toLocaleString() ?? 'No reportados'}</b></span><span>Reasoning <b>${reasoning?.toLocaleString() ?? 'No reportado'}</b></span><span>KV reutilizada <b>${cached?.toLocaleString() ?? 'No reportada'}</b></span><span>Peticiones <b>${requests}</b></span><span>Herramientas <b>${tools}</b></span><span>Esperando aprobación <b>${formatDuration(run.approvalWaitMs)}</b></span><span>Solapamiento workers <b>${overlap ?? (workers.length < 2 ? 'No aplicable' : 'No reportado')}</b></span></div><div class="usage-table-wrap"><table><thead><tr><th>Participante</th><th>Activo</th><th>Modelo</th><th>Entrada</th><th>Reasoning</th><th>Salida</th><th>Req.</th><th>Tools</th></tr></thead><tbody>${participants || '<tr><td colspan="8">El proveedor no informó métricas por participante.</td></tr>'}</tbody></table></div></details>`;
+  }).join('');
+  $('#usage-content').innerHTML = `<dl class="usage-grid"><div><dt>Local requests</dt><dd>${usage.localRequests}</dd></div><div><dt>Cloud requests</dt><dd>${usage.cloudRequests}</dd></div><div><dt>Cloud escalations</dt><dd>${usage.cloudEscalations}</dd></div><div><dt>Local tokens</dt><dd>${usage.localTokens.totalTokens?.toLocaleString() ?? 'Not reported'}</dd></div><div><dt>Cloud tokens</dt><dd>${usage.cloudTokens.totalTokens?.toLocaleString() ?? 'Not reported'}</dd></div><div><dt>Status</dt><dd>${usage.completed ? 'Completed' : 'In progress'}</dd></div></dl><div class="execution-history"><h3>Ejecuciones completas</h3>${runs || '<p class="panel-loading">La próxima ejecución se medirá desde el envío hasta que el agente vuelva a estar en reposo.</p>'}</div>`;
 };
 
 const renderGrantedPermissions = (granted: DesktopSnapshot['grantedPermissions']) => {
   const permissions = $('#permissions');
   permissions.hidden = granted.length === 0;
   permissions.querySelector('span')!.textContent = granted.length ? `Allowed this launch: ${granted.join(', ')}` : '';
+};
+
+const renderMcpStatus = (servers: DesktopSnapshot['mcpServers']) => {
+  const list = $('#mcp-list');
+  if (!servers.length) {
+    list.innerHTML = '<div class="activity-empty">No MCP servers configured. Add them under "mcp.servers" in the project settings file.</div>';
+    return;
+  }
+  list.innerHTML = servers.map((server) => `<div class="mcp-server state-${escapeHtml(server.state)}">
+    <div class="mcp-server-head"><strong>${escapeHtml(server.name)}</strong><span class="mcp-server-state">${escapeHtml(server.type)} · ${escapeHtml(server.state)}</span></div>
+    ${server.serverInfo ? `<div class="mcp-server-detail">${escapeHtml(server.serverInfo.name)} ${escapeHtml(server.serverInfo.version)}</div>` : ''}
+    ${server.tools.length ? `<div class="mcp-server-detail">Tools: ${escapeHtml(server.tools.join(', '))}</div>` : ''}
+    ${server.error ? `<div class="mcp-server-error">${escapeHtml(server.error)}</div>` : ''}
+    ${server.warnings.length ? `<div class="mcp-server-warning">${escapeHtml(server.warnings.join('; '))}</div>` : ''}
+  </div>`).join('');
+};
+
+const renderAgentSelect = (value: DesktopSnapshot) => {
+  const select = $<HTMLSelectElement>('#agent-select');
+  select.innerHTML = value.agents.map((agent) => `<option value="${escapeHtml(agent.id)}" title="${escapeHtml(agent.description ?? agent.source)}">${escapeHtml(agent.name ?? agent.id)}</option>`).join('');
+  const active = value.agents.some((agent) => agent.id === value.activeAgent) ? value.activeAgent : value.agents[0]?.id;
+  if (active) select.value = active;
+  select.disabled = !value.workspaceSelected || value.agents.length === 0;
+  const picker = select.closest('.agent-picker');
+  if (picker instanceof HTMLElement) picker.hidden = value.agents.length === 0;
 };
 
 const populateTaskProfiles = (config: LiminalConfig) => {
@@ -416,6 +529,7 @@ const populateTaskProfiles = (config: LiminalConfig) => {
 const populateSettings = (config: LiminalConfig) => {
   currentConfig = structuredClone(config);
   $<HTMLInputElement>('#setting-endpoint').value = config.model.local.baseUrl;
+  $<HTMLSelectElement>('#setting-backend').value = config.model.local.backend;
   $<HTMLInputElement>('#setting-local-model').value = config.model.local.model;
   const autoTemperature = $<HTMLInputElement>('#setting-temperature-auto');
   const temperature = $<HTMLInputElement>('#setting-temperature');
@@ -440,11 +554,11 @@ const populateSettings = (config: LiminalConfig) => {
   const slotsAuto = $<HTMLInputElement>('#setting-slots-auto');
   const maxAgents = $<HTMLInputElement>('#setting-max-local-agents');
   slotsAuto.checked = config.orchestration.autoDetectLocalSlots;
-  maxAgents.value = String(config.orchestration.maxLocalAgents);
+  maxAgents.value = String(Math.min(2, config.orchestration.maxLocalAgents));
   maxAgents.disabled = slotsAuto.checked;
   $('#orchestration-detection').textContent = slotsAuto.checked && currentLocalHealth.parallelSlots
-    ? `llama.cpp reports ${currentLocalHealth.parallelSlots} parallel slots. Liminal will use at most ${Math.min(3, currentLocalHealth.parallelSlots)} local agents.`
-    : `Slot detection unavailable or disabled; using the configured limit of ${config.orchestration.maxLocalAgents}.`;
+    ? `llama.cpp reports ${currentLocalHealth.parallelSlots} slots. Liminal will run at most ${Math.min(2, currentLocalHealth.parallelSlots)} concurrent workers; the coordinator reuses one of those slots.`
+    : `Slot detection unavailable or disabled; using the configured limit of ${Math.min(2, config.orchestration.maxLocalAgents)} concurrent workers.`;
   $<HTMLSelectElement>('#setting-context-strategy').value = config.context.strategy;
   $('#context-strategy-help').textContent = config.context.strategy === 'opencode'
     ? 'Keeps literal history until the context nears its limit, then replaces older exchanges with a checkpoint and preserves the recent tail.'
@@ -478,15 +592,21 @@ const refreshInspection = async () => {
 };
 
 const applySnapshot = (value: DesktopSnapshot) => {
-  activeSessionId = value.activeSession?.id; currentUsage = value.activeSession?.usage; currentWorkspace = value.workspace; workspaceReady = value.workspaceSelected;
+  pendingAttachments = []; renderPendingAttachments();
+  activeSessionId = value.activeSession?.id; currentUsage = value.activeSession?.usage; currentExecutionRuns = value.activeSession?.executionRuns ?? []; currentWorkspace = value.workspace; workspaceReady = value.workspaceSelected;
   sessionsCache = value.sessions; allSessionsCache = value.allSessions; projectsCache = value.projects; currentLocalHealth = value.localHealth;
   $('#workspace-name').textContent = value.workspaceName; $('#workspace-path').textContent = value.workspaceSelected ? value.workspace : 'No project selected';
   $('#chat-title').textContent = value.activeSession?.title ?? 'New conversation';
   $<HTMLSelectElement>('#mode').value = value.mode;
   $('#composer-mode').textContent = value.mode === 'auto' ? 'Auto task routing' : value.mode === 'local' ? 'Local only' : 'Cloud · Codex';
   $('#health-dot').classList.toggle('online', value.localHealth.ok);
-  $('#health-label').textContent = value.localHealth.ok ? 'Local model connected' : 'Local model offline';
+  $('#health-dot').title = value.localHealth.detail ?? '';
+  $('#health-label').textContent = value.localHealth.ok
+    ? value.localHealth.loading ? 'Local model loading…' : 'Local model connected'
+    : 'Local model offline';
   renderGrantedPermissions(value.grantedPermissions);
+  renderMcpStatus(value.mcpServers);
+  renderAgentSelect(value);
   $<HTMLButtonElement>('#new-chat').disabled = !workspaceReady;
   renderSessions(); renderProjectMenu(); renderUsage(value.activeSession?.usage); populateSettings(value.config);
   if (value.activeSession) renderMessages(value.activeSession.messages); else { messages.innerHTML = ''; messages.append(createEmpty()); }
@@ -506,6 +626,7 @@ const handleAgentEvent = (event: AgentEvent) => {
     case 'execution-plan': addExecutionPlan(event.phases); scrollEnd(); break;
     case 'conceptual-design': finalizeReasoning(); addConceptualDesign(event.content); break;
     case 'provider-selected':
+      finalizeReasoning();
       activeActivityProvider = event.provider;
       if (runStartActivity) setActivityProvider(runStartActivity, event.provider);
       addActivity(`${event.provider === 'local' ? 'Qwen' : 'Codex'} selected`, event.reason, 'ok');
@@ -514,6 +635,7 @@ const handleAgentEvent = (event: AgentEvent) => {
     case 'context-status': break;
     case 'context-compacted': addCompactionBlock(event); break;
     case 'memory-updated': addMemoryBlock(event.summary); break;
+    case 'instructions-updated': addActivity('Instructions updated', event.sources.join(', ')); break;
     case 'reasoning-delta':
       if (!reasoningStarted) reasoningStarted = Date.now();
       reasoningText += event.delta;
@@ -527,25 +649,63 @@ const handleAgentEvent = (event: AgentEvent) => {
       reasoningLive.querySelector('pre')!.textContent = reasoningText;
       scrollEnd(); break;
     case 'progress': addCodexProgress(event.message); scrollEnd(); break;
-    case 'provider-tool': addToolBlock(event.name, event.input, { ok: event.ok, output: event.output, truncated: false, ...(event.ok ? {} : { errorKind: 'execution' as const }) }); break;
+    case 'provider-tool': finalizeReasoning(); addToolBlock(event.name, event.input, { ok: event.ok, output: event.output, truncated: false, ...(event.ok ? {} : { errorKind: 'execution' as const }) }); break;
     case 'text-delta':
+      // The answer interrupts thinking: close the block so later reasoning starts a new one below.
+      finalizeReasoning();
       assistant ??= addMessage('assistant'); assistant.classList.remove('assistant-pending'); assistantText += event.delta; assistant.textContent = assistantText; scrollEnd(); break;
     case 'iteration-completed':
       if (event.provider === 'local') {
         addLocalProgress(event.message);
         if (event.message.trim()) { assistant?.remove(); assistantText = ''; assistant = addMessage('assistant'); assistant.classList.add('assistant-pending'); assistant.innerHTML = '<span class="pending-copy"><span class="mini-spinner" aria-hidden="true"></span><span>Qwen está trabajando…</span></span>'; }
-        if (reasoningText && !reasoningText.endsWith('\n\n')) reasoningText += '\n\n';
+        finalizeReasoning();
       }
       break;
     case 'finalization-started':
+      finalizeReasoning();
       addActivity('Preparing final summary', 'Tool iteration limit reached; tools are disabled for this closing response.', 'tool');
       assistant ??= addMessage('assistant'); assistant.classList.add('assistant-pending'); assistant.innerHTML = '<span class="pending-copy"><span class="mini-spinner" aria-hidden="true"></span><span>Qwen está preparando el resumen final…</span></span>';
       assistantText = '';
       break;
-    case 'tool-started': addActivity(event.name, JSON.stringify(event.input, null, 2), 'tool'); break;
+    case 'tool-started':
+      // A tool call interrupts thinking: close the current block so the next thinking
+      // segment renders as its own block below the tool result, in chronological order.
+      finalizeReasoning();
+      addActivity(event.name, JSON.stringify(event.input, null, 2), 'tool'); break;
     case 'tool-finished': addActivity(event.result.ok ? `${event.name} completed` : `${event.name} failed`, event.result.output, event.result.ok ? 'ok' : 'error'); addToolBlock(event.name, event.input, event.result); break;
     case 'routing': addActivity(event.event.to === 'cloud' ? 'Routed to Codex' : 'Continuing with Qwen', event.event.reason, 'tool'); break;
+    case 'subagent-started': {
+      // Delegated subagents appear on the parallel-run board, like orchestrated workers.
+      const boardId = `delegated-${event.sessionID.slice(0, 8)}`;
+      parallelAgents.set(boardId, {
+        id: boardId, kind: 'subagent', provider: 'local', model: currentConfig.model.local.model,
+        taskLabel: event.description ? `Subagente ${event.agent} · ${event.description}` : `Subagente ${event.agent}`,
+        status: 'running', progress: 'Iniciado', usage: {},
+      });
+      scheduleAgentBoardRender(true);
+      addActivity(`Subagente ${event.agent} iniciado`, `Sesión hija ${event.sessionID.slice(0, 8)}${event.description ? ` — ${event.description}` : ''}`, 'tool');
+      break;
+    }
+    case 'subagent-update': {
+      const boardId = `delegated-${event.sessionID.slice(0, 8)}`;
+      const current = parallelAgents.get(boardId);
+      parallelAgents.set(boardId, {
+        ...(current ?? { id: boardId, kind: 'subagent' as const, provider: 'local' as const, model: currentConfig.model.local.model, taskLabel: `Subagente ${event.agent}` }),
+        status: event.status === 'completed' ? 'completed' as const : event.status === 'failed' ? 'failed' as const : 'running' as const,
+        progress: event.message.slice(0, 180), usage: current?.usage ?? {},
+      });
+      pushAgentTrace(boardId, {
+        kind: event.status === 'failed' ? 'progress' : 'message',
+        title: `Subagente ${event.agent} · ${event.status}`,
+        detail: event.message,
+        ...(event.status === 'failed' ? { status: 'error' as const } : event.status === 'completed' ? { status: 'ok' as const } : {}),
+      });
+      scheduleAgentBoardRender();
+      addActivity(`Subagente ${event.agent}: ${event.status}`, event.message, event.status === 'failed' ? 'error' : event.status === 'completed' ? 'ok' : 'tool');
+      break;
+    }
     case 'usage-updated': renderUsage(event.usage); break;
+    case 'formatted': addActivity(`Formatted ${event.path}`, `${event.command} ${event.ok ? '— ok' : `— failed: ${event.error ?? ''}`}`, event.ok ? 'ok' : 'error'); break;
     case 'verification': addActivity(event.skipped ? 'Verification skipped' : event.ok ? 'Changes verified' : 'Verification failed', event.message, event.ok ? 'ok' : 'error'); break;
     case 'error': finalizeReasoning(); finalizeCodexProgress(); finalizeLocalProgress(); addActivity('Run error', event.message, 'error'); renderRunError(event.message); break;
     case 'run-finished': finalizeReasoning(); finalizeCodexProgress(event.result); finalizeLocalProgress(); if (!assistant) assistant = addMessage('assistant'); assistant.classList.remove('assistant-pending'); if (!assistantText && event.result) assistantText = event.result; assistant.innerHTML = renderMarkdown(assistantText || event.result); addActivity('Run complete', event.provider, 'ok'); break;
@@ -561,11 +721,17 @@ window.liminal.onEvent((value) => {
     pushAgentTrace(`agent-${value.taskId}`, { kind: 'progress', title: 'El agente falló', detail: value.error, status: 'error' });
     renderAgentBoard();
   }
-  if (value.type === 'run-state') { setRunning(value.running); if (!running) { assistant = undefined; assistantText = ''; prompt.focus(); } }
+  if (value.type === 'run-state') { setRunning(value.running); if (!running) { finalizeReasoning(); assistant = undefined; assistantText = ''; prompt.focus(); } }
   if (value.type === 'queue-updated') { queuedRuns = value.queuedRuns; renderQueue(); }
   if (value.type === 'queued-run-started') {
     queuedRuns = (queuedRuns ?? []).filter((run) => run.id !== value.run.id); renderQueue();
-    autoFollow = true; addMessage('user', value.run.objective); assistant = undefined; assistantText = ''; reasoningText = '';
+    autoFollow = true; addMessage('user', value.run.objective); assistant = undefined; assistantText = ''; finalizeReasoning();
+  }
+  if (value.type === 'background') {
+    const notification = value.notification;
+    const status = notification.ok ? 'finalizó correctamente' : notification.error ? `falló: ${notification.error}` : `finalizó con código ${notification.exitCode ?? 'null'}`;
+    const detail = notification.outputFile ? `${notification.output}\nSalida completa: ${notification.outputFile}` : notification.output.trim();
+    addActivity(`Proceso en background · ${notification.command}`, `${status}${detail ? `\n\n${detail.slice(0, 800)}` : ''}`, notification.ok ? 'ok' : 'error');
   }
   if (value.type === 'run-plan') {
     approval.hidden = false;
@@ -589,7 +755,7 @@ window.liminal.onEvent((value) => {
     approval.hidden = false;
     approval.classList.add('plan-confirmation', 'orchestration-confirmation');
     const cloudAvailable = currentConfig.model.cloud.enabled && currentConfig.permissions.cloud !== 'deny';
-    approval.innerHTML = `<strong>Revisa el plan real de subagentes</strong><p>${escapeHtml(value.reason)}</p><ol>${value.plan.tasks.map((task, index) => `<li><div><span>${escapeHtml(task.title)}</span><small>${escapeHtml(task.objective)}</small>${task.steps?.length ? `<ol class="task-steps">${task.steps.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}</ol>` : ''}<small><b>Archivos:</b> ${escapeHtml(task.ownedPaths.join(', '))}</small><small><b>Depende de:</b> ${escapeHtml(task.dependencies.join(', ') || 'ninguna')} · <b>Contratos:</b> ${escapeHtml(task.contractIds.join(', ') || 'ninguno')}</small><small><b>Aceptación:</b> ${escapeHtml(task.acceptance.join('; '))}</small></div><label><span class="sr-only">Modelo para ${escapeHtml(task.title)}</span><select data-orchestration-provider="${index}"><option value="local" ${task.provider === 'local' ? 'selected' : ''}>Local · Qwen</option><option value="cloud" ${task.provider === 'cloud' ? 'selected' : ''} ${cloudAvailable ? '' : 'disabled'}>Cloud · Codex</option></select></label></li>`).join('')}</ol><p class="plan-consent">Las tareas sin dependencias comunes se ejecutarán en paralelo. Al iniciar, este mismo plan se guardará en tasks.md. Codex solo queda autorizado si una tarea permanece asignada a Cloud.</p><div class="approval-actions"><button class="approve" type="button">Iniciar plan</button><button class="deny" type="button">Cancelar</button></div>`;
+    approval.innerHTML = `<strong>Revisa el plan real de subagentes</strong><p>${escapeHtml(value.reason)}</p><ol>${value.plan.tasks.map((task, index) => { const waits = (task.dependencyDetails ?? []).map((detail) => `${detail.taskId}: ${detail.reason} [${detail.requiredArtifact ?? 'artefacto no indicado'}]`).join('; '); return `<li><div><span>${escapeHtml(task.title)}</span><small>${escapeHtml(task.objective)}</small>${task.steps?.length ? `<ol class="task-steps">${task.steps.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}</ol>` : ''}<small><b>Archivos:</b> ${escapeHtml(task.ownedPaths.join(', '))}</small><small><b>Ejecución:</b> ${task.dependencies.length ? `Espera · ${escapeHtml(waits)}` : 'Paralela desde el inicio'} · <b>Contratos:</b> ${escapeHtml(task.contractIds.join(', ') || 'ninguno')}</small><small><b>Aceptación:</b> ${escapeHtml(task.acceptance.join('; '))}</small></div><label><span class="sr-only">Modelo para ${escapeHtml(task.title)}</span><select data-orchestration-provider="${index}"><option value="local" ${task.provider === 'local' ? 'selected' : ''}>Local · Qwen</option><option value="cloud" ${task.provider === 'cloud' ? 'selected' : ''} ${cloudAvailable ? '' : 'disabled'}>Cloud · Codex</option></select></label></li>`; }).join('')}</ol><p class="plan-consent">Las interfaces compartidas se resuelven mediante contratos para que los workers empiecen en paralelo. Solo un artefacto generado durante la ejecución puede hacer que una tarea espere. Al iniciar, este plan se guardará en tasks.md.</p><div class="approval-actions"><button class="approve" type="button">Iniciar plan</button><button class="deny" type="button">Cancelar</button></div>`;
     const decide = (accepted: boolean) => {
       const providers = accepted ? value.plan.tasks.map((task, index) => ({ id: task.id, provider: approval.querySelector<HTMLSelectElement>(`[data-orchestration-provider="${index}"]`)?.value === 'cloud' ? 'cloud' as const : 'local' as const })) : undefined;
       approval.hidden = true; approval.classList.remove('plan-confirmation', 'orchestration-confirmation'); approval.innerHTML = '';
@@ -610,12 +776,12 @@ window.liminal.onEvent((value) => {
   if (value.type === 'phase-started') {
     pendingOptimisticMessage = undefined;
     if (assistant?.classList.contains('assistant-pending')) assistant.remove();
-    assistant = undefined; assistantText = ''; reasoningText = '';
+    assistant = undefined; assistantText = ''; finalizeReasoning();
     assistant = addMessage('assistant'); assistant.classList.add('assistant-pending');
     assistant.innerHTML = `<span class="pending-copy"><span class="mini-spinner" aria-hidden="true"></span><span>${value.phase.provider === 'local' ? 'Qwen' : 'Codex'} · ${escapeHtml(value.phase.label)}…</span></span>`;
     addActivity(`Execution block ${value.index + 1}/${value.total}`, value.phase.label, 'tool');
   }
-  if (value.type === 'session') { activeSessionId = value.session.id; $('#chat-title').textContent = value.session.title; currentUsage = value.session.usage; renderUsage(currentUsage); void window.liminal.snapshot().then((snapshot) => { sessionsCache = snapshot.sessions; allSessionsCache = snapshot.allSessions; projectsCache = snapshot.projects; renderSessions(); renderProjectMenu(); }); }
+  if (value.type === 'session') { activeSessionId = value.session.id; $('#chat-title').textContent = value.session.title; currentUsage = value.session.usage; currentExecutionRuns = value.session.executionRuns ?? []; renderUsage(currentUsage); void window.liminal.snapshot().then((snapshot) => { sessionsCache = snapshot.sessions; allSessionsCache = snapshot.allSessions; projectsCache = snapshot.projects; renderSessions(); renderProjectMenu(); }); }
   if (value.type === 'approval') {
     approval.classList.remove('plan-confirmation');
     approval.hidden = false; approval.innerHTML = `<strong>Allow ${escapeHtml(value.request.permission)} for this launch?</strong><p>${escapeHtml(value.request.tool)} · ${escapeHtml(value.request.reason)}</p><div class="approval-actions"><button class="approve">Allow</button><button class="deny">Deny</button></div>`;
@@ -635,25 +801,26 @@ window.liminal.onEvent((value) => {
 const switchPanel = async (id: string) => {
   document.querySelectorAll('.panel-view').forEach((view) => view.classList.toggle('active', view.id === id));
   document.querySelectorAll<HTMLButtonElement>('[data-panel]').forEach((button) => button.classList.toggle('active', button.dataset.panel === id));
-  $('#panel-title').textContent = ({'activity-view':'Activity','files-view':'Files','diff-view':'Changes','usage-view':'Usage','settings-view':'Settings'} as Record<string,string>)[id] ?? 'Workspace';
+  $('#panel-title').textContent = ({'activity-view':'Activity','files-view':'Files','diff-view':'Changes','mcp-view':'MCP servers','usage-view':'Usage','settings-view':'Settings'} as Record<string,string>)[id] ?? 'Workspace';
   if ((id === 'files-view' || id === 'diff-view') && !inspection) await refreshInspection();
 };
 
 const beginRun = async (objective: string, task?: string, showUser = true) => {
+  const attachments = showUser ? [...pendingAttachments] : [...(lastRun?.attachments ?? [])];
   if (!workspaceReady) return;
   if (running) {
-    try { await window.liminal.startRun(objective, task); prompt.value = ''; resizePrompt(); prompt.focus(); }
+    try { await window.liminal.startRun(objective, task, attachments); prompt.value = ''; pendingAttachments = []; renderPendingAttachments(); resizePrompt(); prompt.focus(); }
     catch (error) { addActivity('Could not queue message', error instanceof Error ? error.message : String(error), 'error'); }
     return;
   }
-  lastRun = { objective, ...(task ? { task } : {}) };
+  lastRun = { objective, ...(task ? { task } : {}), ...(attachments.length ? { attachments } : {}) };
   parallelAgents.clear(); parallelAgentTraces.clear(); renderAgentBoard(); plannerBlock = undefined; plannerReasoning = '';
   document.querySelectorAll('[data-retry-run]').forEach((button) => button.remove());
   setRunning(true);
-  autoFollow = true; const optimisticMessage = showUser ? addMessage('user', objective) : undefined; pendingOptimisticMessage = optimisticMessage; assistant = undefined; assistantText = ''; reasoningText = '';
+  autoFollow = true; const optimisticMessage = showUser ? addMessage('user', objective, undefined, attachments) : undefined; pendingOptimisticMessage = optimisticMessage; assistant = undefined; assistantText = ''; finalizeReasoning();
   if ($<HTMLSelectElement>('#mode').value === 'auto' && (objective.length >= 160 || objective.split(/\r?\n/).filter(Boolean).length >= 3)) { assistant = addMessage('assistant'); assistant.classList.add('assistant-pending'); assistant.innerHTML = '<span class="pending-copy"><span class="mini-spinner" aria-hidden="true"></span><span>Qwen está preparando el plan…</span></span>'; }
   if (showUser) { prompt.value = ''; resizePrompt(); }
-  try { await window.liminal.startRun(objective, task); }
+  try { await window.liminal.startRun(objective, task, attachments); pendingAttachments = []; renderPendingAttachments(); }
   catch (error) {
     optimisticMessage?.remove();
     const detail = error instanceof Error ? error.message : String(error);
@@ -665,8 +832,19 @@ const beginRun = async (objective: string, task?: string, showUser = true) => {
 };
 $('#composer').addEventListener('submit', (event) => {
   event.preventDefault();
-  const objective = prompt.value.trim(); if (!objective) return;
+  const objective = prompt.value.trim(); if (!objective && !pendingAttachments.length) return;
   void beginRun(objective, $<HTMLSelectElement>('#task-profile').value || undefined);
+});
+$<HTMLButtonElement>('#attach-image').addEventListener('click', () => $<HTMLInputElement>('#image-input').click());
+$<HTMLInputElement>('#image-input').addEventListener('change', (event) => {
+  const input = event.target as HTMLInputElement;
+  if (input.files?.length) void addImageFiles(input.files).catch((error) => addActivity('No se pudo adjuntar la imagen', String(error), 'error'));
+  input.value = '';
+});
+$('#composer-attachments').addEventListener('click', (event) => {
+  const button = (event.target as Element).closest<HTMLButtonElement>('[data-remove-attachment]');
+  if (!button) return;
+  pendingAttachments = pendingAttachments.filter((attachment) => attachment.id !== button.dataset.removeAttachment); renderPendingAttachments(); prompt.focus();
 });
 messages.addEventListener('click', (event) => {
   const retry = (event.target as Element).closest<HTMLButtonElement>('[data-subagent-retry],[data-subagent-stop]');
@@ -720,11 +898,25 @@ $('#activity-close').addEventListener('click', () => { $('#activity').classList.
 $('#permissions-clear').addEventListener('click', async () => applySnapshot(await window.liminal.clearPermissions()));
 document.querySelectorAll<HTMLButtonElement>('[data-panel]').forEach((button) => button.addEventListener('click', () => void switchPanel(button.dataset.panel!)));
 $<HTMLSelectElement>('#mode').addEventListener('change', async (event) => { const mode = await window.liminal.setMode((event.target as HTMLSelectElement).value as ModelMode); $('#composer-mode').textContent = mode === 'auto' ? 'Auto task routing' : mode === 'local' ? 'Local only' : 'Cloud · Codex'; });
+$<HTMLSelectElement>('#agent-select').addEventListener('change', (event) => {
+  const select = event.target as HTMLSelectElement;
+  window.liminal.selectAgent(select.value || undefined)
+    .then((snapshot) => applySnapshot(snapshot))
+    .catch((error: unknown) => addActivity('Agent selection failed', error instanceof Error ? error.message : String(error), 'error'));
+});
 $('#test-local').addEventListener('click', async () => {
   $('#connection-result').textContent = 'Testing…';
   try {
     const result = await window.liminal.testLocal({ baseUrl: $<HTMLInputElement>('#setting-endpoint').value, model: $<HTMLInputElement>('#setting-local-model').value });
-    $('#connection-result').textContent = result.ok ? `Qwen is connected${result.contextSize ? ` · ${result.contextSize.toLocaleString()} context tokens` : ''}${result.temperature !== undefined ? ` · temperature ${result.temperature}` : ''}${result.parallelSlots ? ` · ${result.parallelSlots} parallel slots` : ''}.` : `Connection failed: ${result.detail ?? 'unknown error'}`;
+    const extras = [
+      result.contextSize ? `${result.contextSize.toLocaleString()} context tokens` : undefined,
+      result.temperature !== undefined ? `temperature ${result.temperature}` : undefined,
+      result.parallelSlots ? `${result.parallelSlots} parallel slots` : undefined,
+      result.capabilities?.reasoningEfforts?.length ? `reasoning ${result.capabilities.reasoningEfforts.join('/')}` : undefined,
+      result.capabilities?.vision ? 'vision input' : undefined,
+      result.loading ? 'model loading' : undefined,
+    ].filter(Boolean);
+    $('#connection-result').textContent = result.ok ? `Local model is connected${extras.length ? ` · ${extras.join(' · ')}` : ''}.` : `Connection failed: ${result.detail ?? 'unknown error'}`;
     if (result.contextSize && $<HTMLInputElement>('#setting-context-auto').checked) {
       $<HTMLInputElement>('#setting-context-size').value = String(result.contextSize);
       $('#context-detection').textContent = `Detected ${result.contextSize.toLocaleString()} tokens via /${result.source}. Save settings to use it.`;
@@ -733,6 +925,16 @@ $('#test-local').addEventListener('click', async () => {
       $<HTMLInputElement>('#setting-temperature').value = String(result.temperature);
       $('#temperature-detection').textContent = `Detected ${result.temperature} via /props. Save settings to use it.`;
     }
+  } catch (error) { $('#connection-result').textContent = error instanceof Error ? error.message : String(error); }
+});
+$('#list-local-models').addEventListener('click', async () => {
+  $('#connection-result').textContent = 'Listing models…';
+  try {
+    const models = await window.liminal.listLocalModels($<HTMLInputElement>('#setting-endpoint').value);
+    $<HTMLDataListElement>('#local-model-list').innerHTML = models
+      .map((model) => `<option value="${escapeHtml(model.id)}">${escapeHtml(model.id)}${model.contextLength ? ` · ${model.contextLength.toLocaleString()} ctx` : ''}${model.loaded ? ' · loaded' : ''}${model.asleep ? ' · asleep' : ''}</option>`)
+      .join('');
+    $('#connection-result').textContent = models.length ? `${models.length} model${models.length === 1 ? '' : 's'} reported by the server; suggestions appear on the Model field.` : 'The server reported no models.';
   } catch (error) { $('#connection-result').textContent = error instanceof Error ? error.message : String(error); }
 });
 $<HTMLInputElement>('#setting-context-auto').addEventListener('change', (event) => {
@@ -746,10 +948,23 @@ $<HTMLInputElement>('#setting-temperature-auto').addEventListener('change', (eve
   $('#temperature-detection').textContent = automatic ? 'The active llama.cpp temperature will be detected when settings are saved.' : 'Manual override enabled.';
 });
 $<HTMLInputElement>('#setting-reasoning-effort').addEventListener('input', updateReasoningEffortLabel);
+// Copy buttons live inside freshly rendered markdown anywhere in the page, so
+// handle them with one delegated listener on the document.
+document.addEventListener('click', (event) => {
+  const button = event.target instanceof Element ? event.target.closest('.code-copy') : null;
+  if (!(button instanceof HTMLButtonElement)) return;
+  const text = button.closest('.code-bubble')?.querySelector('pre')?.textContent ?? '';
+  void copyText(text).then((copied) => {
+    button.classList.toggle('copied', copied);
+    const label = button.querySelector('span');
+    if (label) label.textContent = copied ? 'Copied' : 'Error';
+    setTimeout(() => { button.classList.remove('copied'); if (label) label.textContent = 'Copy'; }, 1_500);
+  });
+});
 $<HTMLInputElement>('#setting-slots-auto').addEventListener('change', (event) => {
   const automatic = (event.target as HTMLInputElement).checked;
   $<HTMLInputElement>('#setting-max-local-agents').disabled = automatic;
-  $('#orchestration-detection').textContent = automatic ? 'The active llama.cpp slot count will be detected when settings are saved.' : 'Manual local-agent limit enabled.';
+  $('#orchestration-detection').textContent = automatic ? 'The active llama.cpp slot count will be detected when settings are saved; no more than two workers will generate concurrently.' : 'Manual concurrent-worker limit enabled. The coordinator does not reserve another slot.';
 });
 $<HTMLSelectElement>('#setting-context-strategy').addEventListener('change', (event) => {
   $('#context-strategy-help').textContent = (event.target as HTMLSelectElement).value === 'opencode'
@@ -760,6 +975,7 @@ $('#settings-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const next = structuredClone(currentConfig);
   next.model.local.baseUrl = $<HTMLInputElement>('#setting-endpoint').value;
+  next.model.local.backend = $<HTMLSelectElement>('#setting-backend').value as 'llamacpp' | 'basalt' | 'openai-compatible';
   next.model.local.model = $<HTMLInputElement>('#setting-local-model').value;
   next.model.local.autoDetectTemperature = $<HTMLInputElement>('#setting-temperature-auto').checked;
   next.model.local.temperature = Number($<HTMLInputElement>('#setting-temperature').value);

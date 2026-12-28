@@ -97,6 +97,7 @@
         </div>
         <div class="approval" id="approval" role="alert" aria-live="assertive" hidden></div>
         <form class="composer" id="composer">
+          <div id="composer-attachments" class="composer-attachments" aria-label="Attached images" hidden></div>
           <textarea
             id="prompt"
             rows="1"
@@ -105,7 +106,14 @@
           ></textarea>
           <div class="composer-meta">
             <span><span class="mini-dot"></span><span id="composer-mode">Auto routing</span></span>
+            <label class="agent-picker" for="agent-select">Agente
+              <select id="agent-select" aria-label="Perfil de agente activo" title="Agent profile for this conversation"></select>
+            </label>
             <div class="composer-actions">
+              <input id="image-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple hidden />
+              <button type="button" id="attach-image" aria-label="Attach images" title="Attach images">
+                <svg viewBox="0 0 24 24"><path d="M8.5 12.5 15 6a4 4 0 0 1 5.7 5.6l-8.9 9a6 6 0 0 1-8.5-8.5l9-9a2.5 2.5 0 0 1 3.5 3.6l-8.5 8.4a1 1 0 0 1-1.4-1.4l8-8" /></svg>
+              </button>
               <button
                 type="button"
                 id="cancel-run"
@@ -139,6 +147,7 @@
         <nav class="panel-tabs" aria-label="Workspace tools">
           <button class="active" data-panel="activity-view">Activity</button
           ><button data-panel="files-view">Files</button><button data-panel="diff-view">Diff</button
+          ><button data-panel="mcp-view">MCP</button
           ><button data-panel="usage-view">Usage</button
           ><button data-panel="settings-view">Settings</button>
         </nav>
@@ -165,6 +174,9 @@
           <pre id="git-status" class="git-status"></pre>
           <pre id="diff-content" class="code-preview"></pre>
         </section>
+        <section id="mcp-view" class="panel-view">
+          <div id="mcp-list" class="mcp-list"></div>
+        </section>
         <section id="usage-view" class="panel-view">
           <div id="usage-content" class="usage-content"></div>
         </section>
@@ -173,7 +185,14 @@
             <fieldset>
               <legend>Local model</legend>
               <label>Endpoint<input id="setting-endpoint" type="url" required /></label
-              ><label>Model<input id="setting-local-model" required /></label>
+              ><label
+                >Backend<select id="setting-backend">
+                  <option value="llamacpp">llama.cpp</option>
+                  <option value="basalt">basalt</option>
+                  <option value="openai-compatible">OpenAI-compatible</option>
+                </select></label
+              ><label>Model<input id="setting-local-model" required list="local-model-list" /></label>
+              <datalist id="local-model-list"></datalist>
               <label class="check"
                 ><input id="setting-temperature-auto" type="checkbox" /> Auto-detect llama.cpp
                 temperature</label
@@ -233,7 +252,10 @@
                 <p id="reasoning-effort-help" class="form-help"></p>
               </div>
               <button id="test-local" type="button" class="secondary-action">
-                Test Qwen connection
+                Test connection
+              </button>
+              <button id="list-local-models" type="button" class="secondary-action">
+                List server models
               </button>
               <p id="connection-result" class="form-help"></p>
             </fieldset>
@@ -251,11 +273,11 @@
             </fieldset>
             <fieldset>
               <legend>Orchestration</legend>
-              <label class="check"><input id="setting-subagents-enabled" type="checkbox" /> Use subagents for complex tasks</label>
+              <label class="check"><input id="setting-subagents-enabled" type="checkbox" /> Use optional subagents for complex tasks</label>
               <label class="check"><input id="setting-slots-auto" type="checkbox" /> Auto-detect llama.cpp slots</label>
-              <label>Maximum local agents<input id="setting-max-local-agents" type="number" min="1" max="3" /></label>
+              <label>Maximum concurrent local workers<input id="setting-max-local-agents" type="number" min="1" max="2" /></label>
               <p id="orchestration-detection" class="form-help"></p>
-              <p class="form-help">The limit includes the orchestrator. It plans first, then waits while at most two isolated workers run.</p>
+              <p class="form-help">The coordinator plans first, then releases the model while at most two workers generate. It reuses one worker slot for final integration.</p>
             </fieldset>
             <fieldset>
               <legend>Permissions</legend>

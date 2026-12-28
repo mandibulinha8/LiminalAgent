@@ -1,5 +1,7 @@
 import type { AgentEvent, ApprovalRequest, ExecutionPhase, ModelMode, OrchestrationEvent, OrchestrationPlan, PermissionKind, QueuedRun, Session } from '@liminal/shared';
 import type { LiminalConfig } from '@liminal/config';
+import type { LocalContextInspection } from '@liminal/providers';
+import type { McpServerStatus, AgentDefinition, BackgroundFinishNotification } from '@liminal/core';
 
 export type SessionSummary = Pick<Session, 'id' | 'title' | 'workspace' | 'updatedAt' | 'mode'>;
 export type DesktopEvent =
@@ -14,6 +16,7 @@ export type DesktopEvent =
   | { type: 'run-state'; running: boolean }
   | { type: 'queue-updated'; queuedRuns: QueuedRun[] }
   | { type: 'queued-run-started'; run: QueuedRun }
+  | { type: 'background'; notification: BackgroundFinishNotification }
   | { type: 'session'; session: Session };
 
 export interface DesktopSnapshot {
@@ -26,7 +29,12 @@ export interface DesktopSnapshot {
   projects: Array<{ workspace: string; name: string }>;
   activeSession?: Session;
   grantedPermissions: PermissionKind[];
-  localHealth: { ok: boolean; detail?: string; contextSize?: number; temperature?: number; parallelSlots?: number; source?: 'props' | 'models' };
+  localHealth: LocalContextInspection;
+  mcpServers: McpServerStatus[];
+  /** Visible agent profiles (built-ins, OpenCode-compatible files, config). */
+  agents: AgentDefinition[];
+  /** Id of the agent that will handle the next run. */
+  activeAgent: string;
   config: LiminalConfig;
 }
 
