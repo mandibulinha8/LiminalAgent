@@ -2,6 +2,14 @@ export type ModelMode = 'auto' | 'local' | 'cloud';
 export type ProviderKind = 'local' | 'cloud';
 export type MessageRole = 'system' | 'user' | 'assistant' | 'tool';
 
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+  dataUrl: string;
+  size: number;
+}
+
 export interface ToolCall {
   id: string;
   name: string;
@@ -16,6 +24,7 @@ export interface Message {
   toolCallId?: string;
   toolCalls?: ToolCall[];
   reasoningContent?: string;
+  attachments?: MessageAttachment[];
   metadata?: Record<string, unknown>;
 }
 
@@ -23,12 +32,20 @@ export interface Usage {
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
+  reasoningTokens?: number;
+  cachedInputTokens?: number;
 }
 
 export interface ProviderCapabilities {
   streaming: boolean;
   toolCalling: boolean;
   usage: boolean;
+  /** Server-declared support for concurrent tool calls; undefined means unknown. */
+  parallelToolCalls?: boolean;
+  /** Server-declared image input support. */
+  vision?: boolean;
+  /** Server-declared native reasoning-effort parameter support. */
+  reasoningEffort?: boolean;
 }
 
 export interface ToolDefinition {
@@ -43,6 +60,10 @@ export interface GenerationRequest {
   signal?: AbortSignal;
   workspace: string;
   handoff?: CloudHandoff;
+  /** Optional per-request local model name override (e.g. custom commands, agent profiles). */
+  model?: string;
+  /** Optional per-request reasoning-effort override from an agent model variant (`#low`/`#high`). */
+  reasoningEffort?: 'low' | 'balanced' | 'high';
 }
 
 export type ProviderEvent =
@@ -71,7 +92,7 @@ export interface ModelProvider {
 }
 
 export type PermissionLevel = 'allow' | 'ask' | 'deny';
-export type PermissionKind = 'read' | 'write' | 'shell' | 'git' | 'cloud';
+export type PermissionKind = 'read' | 'write' | 'shell' | 'git' | 'cloud' | 'mcp';
 
 export interface ToolContext {
   workspace: string;
@@ -140,6 +161,33 @@ export interface UsageLedger {
   completed: boolean;
 }
 
+export interface ExecutionParticipantUsage {
+  id: string;
+  label: string;
+  role: 'planner' | 'agent' | 'subagent' | 'orchestrator';
+  provider: ProviderKind;
+  model: string;
+  startedAt: string;
+  finishedAt?: string;
+  durationMs: number;
+  modelDurationMs?: number;
+  requests: number;
+  toolCalls: number;
+  failedToolCalls: number;
+  tokens: Usage;
+}
+
+export interface ExecutionRunUsage {
+  id: string;
+  objective: string;
+  startedAt: string;
+  finishedAt: string;
+  status: 'completed' | 'failed' | 'cancelled';
+  totalDurationMs: number;
+  approvalWaitMs: number;
+  participants: ExecutionParticipantUsage[];
+}
+
 export interface MemoryEntry {
   at: string;
   objective: string;
@@ -154,6 +202,7 @@ export interface QueuedRun {
   objective: string;
   task?: string;
   createdAt: string;
+  attachments?: MessageAttachment[];
 }
 
 export interface ExecutionPhase {
@@ -167,6 +216,7 @@ export type SubagentTaskStatus = 'pending' | 'ready' | 'running' | 'blocked' | '
 export interface SharedWorkContract { id: string; description: string; ownerTaskId: string; consumers: string[]; acceptance: string[]; }
 export interface SubagentTask {
   id: string; title: string; objective: string; provider: ProviderKind; dependencies: string[];
+  dependencyDetails?: Array<{ taskId: string; kind: 'contract' | 'artifact'; reason: string; requiredArtifact?: string }>;
   ownedPaths: string[]; contractIds: string[]; steps?: string[]; acceptance: string[]; status: SubagentTaskStatus;
 }
 export interface SubagentReport {
@@ -178,7 +228,7 @@ export interface ParallelAgentState {
   id: string; kind: 'orchestrator' | 'subagent'; provider: ProviderKind; model: string; taskId?: string;
   taskLabel: string; status: SubagentTaskStatus | 'waiting'; progress?: string; usage: Usage;
 }
-export interface OrchestrationPlan { id: string; objective: string; contracts: SharedWorkContract[]; tasks: SubagentTask[]; }
+export interface OrchestrationPlan { id: string; objective: string; attachments?: MessageAttachment[]; contracts: SharedWorkContract[]; tasks: SubagentTask[]; }
 
 export interface Session {
   schemaVersion: 1;
@@ -188,10 +238,13 @@ export interface Session {
   createdAt: string;
   updatedAt: string;
   mode: ModelMode;
+  /** Agent profile selected for this session (persisted across resumes). */
+  agent?: string;
   messages: Message[];
   routing: RoutingEvent[];
   toolSummaries: string[];
   queuedRuns?: QueuedRun[];
+  executionRuns?: ExecutionRunUsage[];
   taskState: { objective?: string; facts: string[]; unresolvedErrors: string[]; verifiedOutcomes: string[]; contextSummary?: string; summaryCursor?: number; memoryEntries?: MemoryEntry[] };
   usage: UsageLedger;
 }
@@ -214,6 +267,10 @@ export type AgentEvent =
   | { type: 'context-status'; characters: number; maximum: number; messages: number; originalMessages: number; compacted: boolean }
   | { type: 'context-compacted'; summary: string; source: 'local' | 'cloud'; messages: number }
   | { type: 'memory-updated'; summary: string; entries: number }
+  | { type: 'instructions-updated'; sources: string[] }
+  | { type: 'subagent-started'; sessionID: string; agent: string; description?: string }
+  | { type: 'subagent-update'; sessionID: string; agent: string; status: 'running' | 'completed' | 'failed'; message: string }
+  | { type: 'formatted'; path: string; command: string; ok: boolean; output?: string; error?: string }
   | { type: 'usage-updated'; usage: UsageLedger }
   | { type: 'verification'; message: string; ok: boolean; skipped?: boolean }
   | { type: 'error'; message: string; recoverable: boolean }
@@ -223,7 +280,7 @@ export type OrchestrationEvent =
   | { type: 'planner-started' }
   | { type: 'planner-reasoning-delta'; delta: string }
   | { type: 'planner-retrying'; reason: string; attempt: number }
-  | { type: 'planner-finished'; tasks: number }
+  | { type: 'planner-finished'; tasks: number; usage?: Usage; durationMs: number; requests: number }
   | { type: 'planner-failed'; reason: string }
   | { type: 'orchestration-planned'; runId: string; planPath: string; tasks: SubagentTask[]; contracts: SharedWorkContract[]; concurrency: number }
   | { type: 'parallel-agent-updated'; runId: string; agent: ParallelAgentState }
