@@ -4,6 +4,7 @@ dist/
 coverage/
 release/
 .liminal/
+liminal.config.json
 benchmarks/results/
 .impeccable/review/
 *.log
