@@ -1,4 +1,4 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -83,9 +83,8 @@ const sourceLabel = (source: InstructionSource): string => source.kind === 'glob
     : `Configured instructions (${source.path})`;
 
 /**
- * Loads ambient project instructions (OpenCode-compatible AGENTS.md / CLAUDE.md).
- * Order: global file, then the workspace root file (AGENTS.md wins over CLAUDE.md),
- * then configured entries (paths, globs, URLs) in config order.
+ * Loads ambient project instructions (OpenCode-compatible AGENTS.md / CLAUDE.md),
+ * plus dynamically discovered nested files for paths the agent explored (I6).
  */
 export class InstructionsLoader {
   private readonly urlCache = new Map<string, string>();
@@ -97,7 +96,40 @@ export class InstructionsLoader {
     this.fetcher = options.fetch ?? globalThis.fetch;
   }
 
-  async load(workspace: string, configured: string[] = []): Promise<LoadedInstructions> {
+  /**
+   * Nested AGENTS.md (or CLAUDE.md fallback) for every directory between the workspace
+   * root and the target, inclusive, shallowest first (I6 dynamic discovery). File targets
+   * resolve to their parent directory; directory targets use themselves. Returns [] when
+   * project config is disabled or the target lives outside the workspace.
+   */
+  async nestedSources(workspace: string, target: string): Promise<InstructionSource[]> {
+    if (projectConfigDisabled()) return [];
+    const root = path.resolve(workspace);
+    const resolved = path.resolve(root, target);
+    let directory: string;
+    try { directory = (await stat(resolved)).isDirectory() ? resolved : path.dirname(resolved); }
+    catch { directory = path.dirname(resolved); }
+    const relative = path.relative(root, directory);
+    if (relative !== '' && (relative.startsWith('..') || path.isAbsolute(relative))) return [];
+    const segments = relative === '' ? [] : relative.split(path.sep);
+    const directories = [root, ...segments.map((_segment, index) => path.join(root, ...segments.slice(0, index + 1)))];
+    const sources: InstructionSource[] = [];
+    for (const directoryPath of directories) {
+      const agents = await readText(path.join(directoryPath, 'AGENTS.md'));
+      const claude = agents === undefined && !claudePromptDisabled() ? await readText(path.join(directoryPath, 'CLAUDE.md')) : undefined;
+      if (agents !== undefined) sources.push({ path: path.join(directoryPath, 'AGENTS.md'), kind: 'project', content: agents });
+      else if (claude !== undefined) sources.push({ path: path.join(directoryPath, 'CLAUDE.md'), kind: 'project', content: claude });
+    }
+    return sources;
+  }
+
+  /**
+   * Loads ambient project instructions. Order: global file, then the workspace root file
+   * (AGENTS.md wins over CLAUDE.md), then dynamically discovered nested files for the
+   * explored targets (I6), then configured entries (paths, globs, URLs) in config order.
+   * Sources deduplicate by path.
+   */
+  async load(workspace: string, configured: string[] = [], dynamicTargets: string[] = []): Promise<LoadedInstructions> {
     const sources: InstructionSource[] = [];
     const seen = new Set<string>();
     const push = (source: InstructionSource): void => {
@@ -115,6 +147,9 @@ export class InstructionsLoader {
       const claude = agents === undefined && !claudePromptDisabled() ? await readText(path.join(root, 'CLAUDE.md')) : undefined;
       if (agents !== undefined) push({ path: path.join(root, 'AGENTS.md'), kind: 'project', content: agents });
       else if (claude !== undefined) push({ path: path.join(root, 'CLAUDE.md'), kind: 'project', content: claude });
+    }
+    for (const target of dynamicTargets) {
+      for (const source of await this.nestedSources(workspace, target)) push(source);
     }
     for (const entry of configured) {
       if (/^https?:\/\//i.test(entry)) {

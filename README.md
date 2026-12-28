@@ -170,6 +170,7 @@ Liminal loads ambient project instructions, compatible with the OpenCode/Claude 
 
 - A global file at `~/.config/liminal/AGENTS.md` (when present) is loaded first.
 - The active workspace's root `AGENTS.md` is loaded next; when a directory has no `AGENTS.md`, Liminal falls back to `CLAUDE.md`.
+- Dynamic discovery: when a tool successfully reads, lists, writes, or edits a workspace path, the `AGENTS.md` (or `CLAUDE.md` fallback) files of every directory between the workspace root and that target join the ambient context for subsequent requests — reading `packages/web/src/x.ts` loads the instruction files of `packages/web/` and `packages/web/src/` when they exist. Sources deduplicate by path, and targets are scoped to the current run.
 - Additional sources can be configured with the top-level `instructions` array in `liminal.config.json`: relative paths, `~/` paths, absolute paths, globs (`*`, `?`, `**`), and HTTP(S) URLs. They load after the discovered files, in config order; a failed URL fetch keeps its last successfully fetched content.
 
 Instruction content is injected into the system prompt (after the workspace guidance, before durable session state) and is reloaded before every model request, so editing an `AGENTS.md` mid-session applies to the next request without a restart. Instructions are ambient context: they are never compacted away with conversation history.

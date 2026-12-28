@@ -106,6 +106,66 @@ describe('InstructionsLoader', () => {
   });
 });
 
+describe('I6 dynamic discovery', () => {
+  const nestedWorkspace = async (): Promise<string> => {
+    const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-instructions-nested-'));
+    await writeFile(path.join(workspace, 'AGENTS.md'), 'ROOT RULES', 'utf8');
+    await mkdir(path.join(workspace, 'packages', 'web', 'src'), { recursive: true });
+    await writeFile(path.join(workspace, 'packages', 'web', 'AGENTS.md'), 'WEB PACKAGE RULES', 'utf8');
+    await writeFile(path.join(workspace, 'packages', 'web', 'src', 'AGENTS.md'), 'SRC RULES', 'utf8');
+    await writeFile(path.join(workspace, 'packages', 'web', 'src', 'x.ts'), 'export const x = 1;', 'utf8');
+    return workspace;
+  };
+
+  it('loads nested AGENTS.md between the workspace and a file target', async () => {
+    const workspace = await nestedWorkspace();
+    const loaded = await isolatedLoader(workspace).load(workspace, [], ['packages/web/src/x.ts']);
+    expect(loaded.sources.map((source) => source.path)).toEqual([
+      path.join(workspace, 'AGENTS.md'),
+      path.join(workspace, 'packages', 'web', 'AGENTS.md'),
+      path.join(workspace, 'packages', 'web', 'src', 'AGENTS.md'),
+    ]);
+    expect(loaded.combined).toContain('WEB PACKAGE RULES');
+    expect(loaded.combined).toContain('SRC RULES');
+  });
+
+  it('directory targets use the directory itself, and repeated targets deduplicate', async () => {
+    const workspace = await nestedWorkspace();
+    const loaded = await isolatedLoader(workspace).load(workspace, [], ['packages/web', 'packages/web/src/x.ts']);
+    expect(loaded.sources.map((source) => source.path)).toEqual([
+      path.join(workspace, 'AGENTS.md'),
+      path.join(workspace, 'packages', 'web', 'AGENTS.md'),
+      path.join(workspace, 'packages', 'web', 'src', 'AGENTS.md'),
+    ]);
+  });
+
+  it('falls back to CLAUDE.md per nested directory', async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-instructions-claude-'));
+    await mkdir(path.join(workspace, 'pkg'), { recursive: true });
+    await writeFile(path.join(workspace, 'pkg', 'CLAUDE.md'), 'CLAUDE NESTED RULES', 'utf8');
+    const loaded = await isolatedLoader(workspace).load(workspace, [], ['pkg/deep/file.ts']);
+    expect(loaded.sources.map((source) => source.path)).toEqual([path.join(workspace, 'pkg', 'CLAUDE.md')]);
+    expect(loaded.combined).toContain('CLAUDE NESTED RULES');
+  });
+
+  it('skips targets outside the workspace and respects the disable flag', async () => {
+    const workspace = await nestedWorkspace();
+    const loader = isolatedLoader(workspace);
+    const outside = await loader.load(workspace, [], ['..']);
+    expect(outside.sources.map((source) => source.path)).toEqual([path.join(workspace, 'AGENTS.md')]);
+
+    const previous = process.env['LIMINAL_DISABLE_PROJECT_CONFIG'];
+    process.env['LIMINAL_DISABLE_PROJECT_CONFIG'] = '1';
+    try {
+      const disabled = await loader.load(workspace, [], ['packages/web/src/x.ts']);
+      expect(disabled.sources).toHaveLength(0);
+    } finally {
+      if (previous === undefined) delete process.env['LIMINAL_DISABLE_PROJECT_CONFIG'];
+      else process.env['LIMINAL_DISABLE_PROJECT_CONFIG'] = previous;
+    }
+  });
+});
+
 describe('instructions in the agent context', () => {
   it('includes instructions in the system message and ignores empty ones', () => {
     const session = {
@@ -171,5 +231,42 @@ describe('agent instructions integration', () => {
     expect(local.requests[0]?.messages[0]?.content).toContain('ORIGINAL INSTRUCTIONS');
     expect(local.requests[1]?.messages[0]?.content).toContain('UPDATED INSTRUCTIONS');
     expect(events.some((event) => event.type === 'instructions-updated')).toBe(true);
+  });
+
+  it('loads nested AGENTS.md after a tool explores a subdirectory (I6)', async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-agent-nested-'));
+    await writeFile(path.join(workspace, 'AGENTS.md'), 'ROOT RULES', 'utf8');
+    await mkdir(path.join(workspace, 'packages', 'web', 'src'), { recursive: true });
+    await writeFile(path.join(workspace, 'packages', 'web', 'AGENTS.md'), 'WEB PACKAGE RULES', 'utf8');
+    await writeFile(path.join(workspace, 'packages', 'web', 'src', 'x.ts'), 'export const x = 1;', 'utf8');
+    class ExploreProvider implements ModelProvider {
+      readonly id = 'mock';
+      readonly kind = 'local' as const;
+      readonly capabilities = { streaming: true, toolCalling: true, usage: true };
+      readonly requests: GenerationRequest[] = [];
+      async generate(request: GenerationRequest): Promise<GenerationResult> {
+        this.requests.push(request);
+        if (this.requests.length === 1) return { content: '', toolCalls: [{ id: '1', name: 'read', arguments: '{"path":"packages/web/src/x.ts"}' }] };
+        return { content: 'Done', toolCalls: [] };
+      }
+    }
+    const local = new ExploreProvider();
+    const config = defaultConfig(); config.model.mode = 'local';
+    const approvals = { approve: async () => true };
+    const engine = new AgentEngine({
+      config, local, cloud: { id: 'cloud', kind: 'cloud', capabilities: { streaming: true, toolCalling: true, usage: true }, generate: async () => ({ content: '', toolCalls: [] }) } as ModelProvider,
+      tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals),
+      sessions: new SessionStore(path.join(workspace, '.sessions')), approvals,
+      instructions: isolatedLoader(workspace),
+    });
+    const result = await engine.run('read the file', { workspace });
+    expect(result.result).toBe('Done');
+    const firstSystem = local.requests[0]?.messages[0]?.content ?? '';
+    expect(firstSystem).toContain('ROOT RULES');
+    expect(firstSystem).not.toContain('WEB PACKAGE RULES');
+    const secondSystem = local.requests[1]?.messages[0]?.content ?? '';
+    expect(secondSystem).toContain('ROOT RULES');
+    expect(secondSystem).toContain('WEB PACKAGE RULES');
+    expect(secondSystem.split('WEB PACKAGE RULES')).toHaveLength(2);
   });
 });

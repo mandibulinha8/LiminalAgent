@@ -140,10 +140,13 @@ export class AgentEngine {
     // Ambient instructions are reloaded before every model request so edits to
     // AGENTS.md/CLAUDE.md during a session apply to the next request.
     const instructionState = { combined: '' };
+    // I6: paths touched by successful tools; their intermediate AGENTS.md files join
+    // the ambient instructions on the next request (deduplicated by path inside the loader).
+    const dynamicInstructionTargets = new Set<string>();
     const refreshInstructions = async (announce: boolean): Promise<void> => {
       try {
         const previous = instructionState.combined;
-        const loaded = await this.instructions.load(session.workspace, this.deps.config.instructions ?? []);
+        const loaded = await this.instructions.load(session.workspace, this.deps.config.instructions ?? [], [...dynamicInstructionTargets]);
         instructionState.combined = loaded.combined;
         if (announce && previous && loaded.combined !== previous) this.emit({ type: 'instructions-updated', sources: loaded.sources.map((source) => source.path) });
       } catch { /* ambient instructions must never break a run */ }
@@ -340,7 +343,12 @@ export class AgentEngine {
           if (this.deps.plugins) await this.deps.plugins.afterTool({ tool: call.name, input, result: toolResult });
           this.emit({ type: 'tool-finished', name: call.name, input, result: toolResult });
           // T6: run the configured formatter after a successful file edit.
-          if (toolResult.ok) await this.maybeFormat(session, call.name, input, options?.signal);
+          if (toolResult.ok) {
+            await this.maybeFormat(session, call.name, input, options?.signal);
+            // I6: remember explored paths so their intermediate AGENTS.md files load next request.
+            const target = typeof input === 'object' && input !== null ? (input as { path?: unknown }).path : undefined;
+            if (typeof target === 'string' && target.trim() !== '') dynamicInstructionTargets.add(path.resolve(session.workspace, target));
+          }
           const content = toolResult.ok ? toolResult.output : `Tool call failed (${toolResult.errorKind ?? 'error'}): ${toolResult.output}`;
           return { call, result: toolResult, message: message('tool', content, { toolCallId: call.id }) };
         };
