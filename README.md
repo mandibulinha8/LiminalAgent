@@ -395,6 +395,6 @@ pnpm test packages/providers/src/local.live.test.ts
 
 In PowerShell, set the three environment variables with `$env:NAME = "value"` before running the test. No live cloud test is provided or run implicitly.
 
-See [tasks.md](./tasks.md) for verified progress, known limitations, and post-MVP phases.
+Verified progress, known limitations, and post-MVP phases are tracked in `tasks.md` and `pendingtasks.md` — local working documents kept out of the public history, like `liminal.config.json`.
 
 Architecture decisions for deferred interfaces are documented in [`docs/opentui-evaluation.md`](./docs/opentui-evaluation.md) and [`docs/desktop-architecture.md`](./docs/desktop-architecture.md).

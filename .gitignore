@@ -5,6 +5,8 @@ coverage/
 release/
 .liminal/
 liminal.config.json
+/tasks.md
+/pendingtasks.md
 benchmarks/results/
 .impeccable/review/
 *.log
