@@ -41,6 +41,19 @@ describe('CodexCliProvider', () => {
     expect(tools).toEqual(['run_command:all pass:true']);
   });
 
+  it('materializes attached images for the Codex CLI image argument', async () => {
+    const script = await fakeScript(`
+      const fs = await import('node:fs');
+      const index = process.argv.indexOf('--image');
+      if (index < 0 || !fs.existsSync(process.argv[index + 1])) process.exit(3);
+      process.stdin.resume();
+      process.stdin.on('end', () => console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'image received'}})));
+    `);
+    const provider = new CodexCliProvider({ executable: process.execPath, prefixArgs: [script], timeoutMs: 2_000 });
+    const result = await provider.generate({ workspace: process.cwd(), messages: [{ id: 'u', role: 'user', content: 'Inspect', createdAt: new Date().toISOString(), attachments: [{ id: 'image', name: 'screen.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,aW1hZ2U=', size: 5 }] }] });
+    expect(result.content).toBe('image received');
+  });
+
   it('reports non-zero exits and supports cancellation', async () => {
     const failing = await fakeScript(`process.stderr.write('authentication required'); process.exit(7);`);
     const failedProvider = new CodexCliProvider({ executable: process.execPath, prefixArgs: [failing], timeoutMs: 2_000 });

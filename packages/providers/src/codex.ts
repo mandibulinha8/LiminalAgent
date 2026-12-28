@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { CloudHandoff, GenerationRequest, GenerationResult, ModelProvider, ProviderEvent } from '@liminal/shared';
 
@@ -92,15 +94,32 @@ export class CodexCliProvider implements ModelProvider {
   async generate(request: GenerationRequest, onEvent?: (event: ProviderEvent) => void): Promise<GenerationResult> {
     const args = [...(this.options.prefixArgs ?? []), 'exec', '--json', '--ephemeral', '--color', 'never', '--sandbox', 'workspace-write', '--skip-git-repo-check', '--cd', request.workspace];
     if (this.options.model) args.push('--model', this.options.model);
+    const attachments = [...new Map(request.messages.flatMap((message) => message.attachments ?? []).map((attachment) => [attachment.id, attachment])).values()];
+    let imageDirectory: string | undefined;
+    if (attachments.length) {
+      imageDirectory = await mkdtemp(path.join(tmpdir(), 'liminal-codex-images-'));
+      for (const [index, attachment] of attachments.entries()) {
+        const extension = ({ 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' } as const)[attachment.mimeType];
+        const prefix = `data:${attachment.mimeType};base64,`;
+        const imagePath = path.join(imageDirectory, `${index + 1}${extension}`);
+        await writeFile(imagePath, Buffer.from(attachment.dataUrl.slice(prefix.length), 'base64'));
+        args.push('--image', imagePath);
+      }
+    }
     args.push('-');
-    const result = await this.run(args, renderHandoff(request.handoff, request.messages), request.workspace, request.signal, (line) => {
-      try {
-        const event = JSON.parse(line) as any;
-        emitCodexTool(event, onEvent);
-        const text = event.item?.type === 'agent_message' ? event.item.text : event.type === 'agent_message' ? event.text : undefined;
-        if (typeof text === 'string' && text) onEvent?.({ type: 'progress', message: text });
-      } catch { /* stderr and non-JSON lines are captured for diagnostics */ }
-    });
+    let result: { code: number; stdout: string; stderr: string };
+    try {
+      result = await this.run(args, renderHandoff(request.handoff, request.messages), request.workspace, request.signal, (line) => {
+        try {
+          const event = JSON.parse(line) as any;
+          emitCodexTool(event, onEvent);
+          const text = event.item?.type === 'agent_message' ? event.item.text : event.type === 'agent_message' ? event.text : undefined;
+          if (typeof text === 'string' && text) onEvent?.({ type: 'progress', message: text });
+        } catch { /* stderr and non-JSON lines are captured for diagnostics */ }
+      });
+    } finally {
+      if (imageDirectory) await rm(imageDirectory, { recursive: true, force: true }).catch(() => undefined);
+    }
     if (result.code !== 0) throw new Error(`Codex CLI exited with ${result.code}: ${result.stderr.slice(-4000) || result.stdout.slice(-4000)}`);
     let content = '';
     let usage: { inputTokens?: number; outputTokens?: number; totalTokens?: number } | undefined;
