@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -75,6 +75,27 @@ describe('tools', () => {
     expect(init.ok).toBe(true);
     expect((await registry.execute('git_status', {}, { workspace })).ok).toBe(true);
     expect((await registry.execute('git_diff', {}, { workspace })).ok).toBe(true);
+  });
+
+  it('falls back to a built-in search when ripgrep is missing', async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-no-rg-'));
+    await writeFile(path.join(workspace, 'sample.ts'), 'export const value = 1;', 'utf8');
+    await mkdir(path.join(workspace, 'src'), { recursive: true });
+    await writeFile(path.join(workspace, 'src', 'nested.ts'), 'const other = 2;', 'utf8');
+    const registry = new ToolRegistry(createDefaultTools(20_000, undefined, { hasRipgrep: async () => false }), levels, { approve: async () => true });
+    const files = await registry.execute('search_files', { pattern: '*.ts' }, { workspace });
+    expect(files.ok).toBe(true);
+    expect(files.output).toContain('sample.ts');
+    expect(files.output).toContain('src/nested.ts');
+    const content = await registry.execute('search_content', { query: 'other', path: 'src' }, { workspace });
+    expect(content.ok).toBe(true);
+    expect(content.output).toContain('src/nested.ts:1:');
+    const empty = await registry.execute('search_content', { query: 'not-present' }, { workspace });
+    expect(empty.ok).toBe(true);
+    expect(empty.output).toBe('(no matches)');
+    const noMatchGlob = await registry.execute('search_files', { pattern: '*.md' }, { workspace });
+    expect(noMatchGlob.ok).toBe(true);
+    expect(noMatchGlob.output).toBe('(no matches)');
   });
 
   it('rejects a directory link that resolves outside the workspace', async () => {
