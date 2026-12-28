@@ -185,7 +185,7 @@ describe('agent skills integration', () => {
     const approvals = { approve: async () => true };
     const engine = new AgentEngine({
       config, local, cloud: { id: 'cloud', kind: 'cloud', capabilities: { streaming: true, toolCalling: true, usage: true }, generate: async () => ({ content: '', toolCalls: [] }) } as ModelProvider,
-      tools: new ToolRegistry([], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals),
+      tools: new ToolRegistry([], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals),
       sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, skills: catalog,
     });
     await engine.run('review the changes @review', { workspace });

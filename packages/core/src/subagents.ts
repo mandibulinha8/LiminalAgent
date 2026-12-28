@@ -69,6 +69,7 @@ export class SubagentRunner {
       cloud: config.permissions.cloud,
       mcp: config.permissions.mcp,
       plugin: config.permissions.plugin,
+      web: config.permissions.web,
     };
     // The subagent tool itself is injected by AgentEngine (which owns depth and
     // cap accounting), so the child registry carries only the standard tools.

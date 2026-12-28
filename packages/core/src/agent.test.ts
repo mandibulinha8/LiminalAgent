@@ -23,7 +23,7 @@ describe('AgentEngine', () => {
     const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-image-context-'));
     const local = new QueueProvider('local', [{ content: 'I inspected the image.', toolCalls: [] }]);
     const config = defaultConfig(); config.model.mode = 'local'; const approvals = { approve: async () => true };
-    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     const attachment = { id: 'image-1', name: 'screen.png', mimeType: 'image/png' as const, dataUrl: 'data:image/png;base64,aW1hZ2U=', size: 5 };
     const result = await engine.run('Describe this screenshot', { workspace, attachments: [attachment] });
     expect(result.session.messages.find((item) => item.role === 'user')?.attachments).toEqual([attachment]);
@@ -36,7 +36,7 @@ describe('AgentEngine', () => {
     process.chdir(processWorkspace);
     const config = defaultConfig(); config.model.mode = 'local';
     const approvals = { approve: async () => true };
-    const engine = new AgentEngine({ config, local: new QueueProvider('local', [{ content: 'Selected', toolCalls: [] }]), cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(selectedWorkspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local: new QueueProvider('local', [{ content: 'Selected', toolCalls: [] }]), cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(selectedWorkspace, '.sessions')), approvals });
     const result = await engine.run('explain this project', { workspace: selectedWorkspace });
     expect(result.session.workspace).toBe(path.resolve(selectedWorkspace));
   });
@@ -50,7 +50,7 @@ describe('AgentEngine', () => {
     ]);
     const cloud = new QueueProvider('cloud', []); const config = defaultConfig(); config.permissions.fileEdits = 'allow';
     const approvals = { approve: async () => true };
-    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     const result = await engine.run('create a file');
     expect(result.result).toBe('Done'); expect(result.session.usage.localRequests).toBe(3); expect(result.session.toolSummaries).toHaveLength(2);
     expect(local.requests[1]?.messages.some((item) => item.reasoningContent === 'I should create the requested file.')).toBe(true);
@@ -71,7 +71,7 @@ describe('AgentEngine', () => {
     ]);
     const config = defaultConfig(); config.model.mode = 'local';
     const approvals = { approve: async () => true };
-    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry([delayed('mutate_one'), delayed('mutate_two')], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry([delayed('mutate_one'), delayed('mutate_two')], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     await engine.run('mutate safely');
     expect(timeline).toEqual(['mutate_one:start', 'mutate_one:end', 'mutate_two:start', 'mutate_two:end']);
   });
@@ -88,7 +88,7 @@ describe('AgentEngine', () => {
     ], { parallelToolCalls: true });
     const config = defaultConfig(); config.model.mode = 'local';
     const approvals = { approve: async () => true };
-    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry([delayed('read'), delayed('list')], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry([delayed('read'), delayed('list')], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     await engine.run('inspect in parallel');
     expect(timeline).toEqual(['read:start', 'list:start', 'read:end', 'list:end']);
   });
@@ -105,7 +105,7 @@ describe('AgentEngine', () => {
     ], { parallelToolCalls: false });
     const config = defaultConfig(); config.model.mode = 'local';
     const approvals = { approve: async () => true };
-    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry([delayed('read'), delayed('list')], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry([delayed('read'), delayed('list')], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     await engine.run('inspect in sequence');
     expect(timeline).toEqual(['read:start', 'read:end', 'list:start', 'list:end']);
   });
@@ -115,7 +115,7 @@ describe('AgentEngine', () => {
     const config = defaultConfig(); config.model.mode = 'local'; config.model.local.backend = 'basalt';
     const local = new QueueProvider('local', [new Error('basalt unavailable')]);
     const approvals = { approve: async () => true };
-    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     await expect(engine.run('hard task')).rejects.toThrow('Basalt is unavailable. Start basalt and press Retry');
   });
 
@@ -128,7 +128,7 @@ describe('AgentEngine', () => {
       { content: 'Done', toolCalls: [] },
     ]);
     const config = defaultConfig(); config.model.mode = 'local'; const approvals = { approve: async () => true };
-    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry([tool('shell', 'shell'), tool('write', 'write')], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry([tool('shell', 'shell'), tool('write', 'write')], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     await engine.run('write and test');
     expect(timeline).toEqual(['write', 'shell']);
     expect(local.requests[1]?.messages.filter((item) => item.role === 'tool').map((item) => item.toolCallId)).toEqual(['test', 'write']);
@@ -140,7 +140,7 @@ describe('AgentEngine', () => {
     const local = new QueueProvider('local', [new Error('local unavailable')]);
     const cloud = new QueueProvider('cloud', [{ content: 'Cloud done', toolCalls: [] }]);
     const approvals = { approve: async () => true };
-    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     await expect(engine.run('hard task')).rejects.toThrow('Qwen is unavailable. Start llama.cpp and press Retry');
     expect(local.requests).toHaveLength(1);
     expect(cloud.requests).toHaveLength(0);
@@ -152,7 +152,7 @@ describe('AgentEngine', () => {
     const local = new QueueProvider('local', [{ content: '', toolCalls: [] }]);
     const cloud = new QueueProvider('cloud', [{ content: 'done', toolCalls: [] }]);
     const approvals = { approve: async () => true };
-    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     await engine.run('Use sk-proj-abcdefghijklmnopqrstuvwxyz carefully');
     const serialized = JSON.stringify(cloud.requests[0]?.handoff);
     expect(serialized).not.toContain('do-not-send');
@@ -168,7 +168,7 @@ describe('AgentEngine', () => {
       { content: 'Continued locally', toolCalls: [] },
     ]);
     const approvals = { approve: async () => false };
-    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     const result = await engine.run('fix the issue', { workspace });
     expect(result.result).toBe('Continued locally');
     expect(local.requests[1]?.messages.at(-1)?.role).toBe('user');
@@ -181,7 +181,7 @@ describe('AgentEngine', () => {
     const config = defaultConfig(); config.model.mode = 'local';
     const approvals = { approve: async () => true };
     const events: any[] = [];
-    const engine = new AgentEngine({ config, local: new QueueProvider('local', [{ content: 'done', toolCalls: [] }]), cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
+    const engine = new AgentEngine({ config, local: new QueueProvider('local', [{ content: 'done', toolCalls: [] }]), cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
     await engine.run('Inspect the interface, change its navigation, add message controls, and verify the complete workflow across the project.', { workspace });
     expect(events.find((event) => event.type === 'execution-plan')?.phases).toHaveLength(3);
   });
@@ -193,7 +193,7 @@ describe('AgentEngine', () => {
     const local = new QueueProvider('local', [{ content: 'Inspection findings', toolCalls: [] }]);
     const cloud = new QueueProvider('cloud', [{ content: 'Implementation complete', toolCalls: [] }]);
     const events: any[] = [];
-    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
+    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
     const first = await engine.run('Build the feature', { workspace, provider: 'local', phase: { label: 'Inspect', instruction: 'Inspect relevant files' } });
     const second = await engine.run('Build the feature', { workspace, session: first.session, provider: 'cloud', recordObjective: false, phase: { label: 'Implement', instruction: 'Implement from the findings' } });
     expect(second.result).toBe('Implementation complete');
@@ -210,7 +210,7 @@ describe('AgentEngine', () => {
     const local = new QueueProvider('local', [{ content: 'Use a strong editorial hierarchy and a responsive split layout.', toolCalls: [] }]);
     const cloud = new QueueProvider('cloud', [{ content: 'Implemented and verified', toolCalls: [] }]);
     const events: any[] = [];
-    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
+    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
     const result = await engine.run('Design and implement a polished responsive interface', { workspace, task: 'design' });
     expect(result.result).toBe('Implemented and verified');
     expect(local.requests).toHaveLength(1);
@@ -227,7 +227,7 @@ describe('AgentEngine', () => {
     const approvals = { approve: async (request: any) => { approvalsSeen.push(request.tool); return true; } };
     const local = new QueueProvider('local', [{ content: 'Implemented locally', toolCalls: [] }]);
     const cloud = new QueueProvider('cloud', [{ content: 'Should not run', toolCalls: [] }]);
-    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     const result = await engine.run('Design and implement the interface', { workspace, provider: 'local', task: 'orchestrated-subagent' });
     expect(result.result).toBe('Implemented locally');
     expect(local.requests).toHaveLength(1);
@@ -243,7 +243,7 @@ describe('AgentEngine', () => {
     const local = new QueueProvider('local', [{ content: 'Finished locally', toolCalls: [] }]);
     const cloud = new QueueProvider('cloud', [new Error('You have reached your usage limit for Codex')]);
     const events: any[] = [];
-    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
+    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
     const result = await engine.run('Implement the change', { workspace });
     expect(result.result).toBe('Finished locally');
     expect(seen).toEqual(['codex_quota_fallback']);
@@ -255,7 +255,7 @@ describe('AgentEngine', () => {
     const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-quota-stop-'));
     const config = defaultConfig(); config.model.mode = 'cloud'; config.routing.requireApprovalBeforeCloud = false; config.permissions.cloud = 'allow';
     const approvals = { approve: async () => false };
-    const engine = new AgentEngine({ config, local: new QueueProvider('local', []), cloud: new QueueProvider('cloud', [new Error('Codex quota exceeded')]), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local: new QueueProvider('local', []), cloud: new QueueProvider('cloud', [new Error('Codex quota exceeded')]), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     await expect(engine.run('Implement the change', { workspace })).rejects.toThrow('Execution stopped by user');
   });
 
@@ -264,7 +264,7 @@ describe('AgentEngine', () => {
     const config = defaultConfig(); config.model.mode = 'local'; config.context.strategy = 'incremental';
     const approvals = { approve: async () => true };
     const events: any[] = [];
-    const engine = new AgentEngine({ config, local: new QueueProvider('local', [{ content: 'Implemented and verified', toolCalls: [] }]), cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
+    const engine = new AgentEngine({ config, local: new QueueProvider('local', [{ content: 'Implemented and verified', toolCalls: [] }]), cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
     const result = await engine.run('Update the converter', { workspace });
     expect(result.session.taskState.contextSummary).toContain('Objective: Update the converter');
     expect(result.session.taskState.contextSummary).toContain('Outcome: Implemented and verified');
@@ -277,7 +277,7 @@ describe('AgentEngine', () => {
     const config = defaultConfig(); config.model.mode = 'cloud'; config.routing.requireApprovalBeforeCloud = false; config.permissions.cloud = 'allow';
     const approvals = { approve: async () => true };
     const events: any[] = [];
-    const engine = new AgentEngine({ config, local: new QueueProvider('local', []), cloud: new QueueProvider('cloud', [{ content: 'done', toolCalls: [] }]), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
+    const engine = new AgentEngine({ config, local: new QueueProvider('local', []), cloud: new QueueProvider('cloud', [{ content: 'done', toolCalls: [] }]), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, onEvent: (event) => events.push(event) });
     await engine.run('work here', { workspace });
     expect(events.find((event) => event.type === 'verification')).toMatchObject({ ok: true, skipped: true });
   });
@@ -287,7 +287,7 @@ describe('AgentEngine', () => {
     const config = defaultConfig(); config.model.mode = 'cloud'; config.routing.requireApprovalBeforeCloud = false; config.permissions.cloud = 'allow';
     const approvals = { approve: async () => true };
     const cloud = new QueueProvider('cloud', [{ content: 'first answer', toolCalls: [] }, { content: 'second answer', toolCalls: [] }]);
-    const engine = new AgentEngine({ config, local: new QueueProvider('local', []), cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local: new QueueProvider('local', []), cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     const first = await engine.run('What is this project?', { workspace });
     await engine.run('Is it complex or simple?', { session: first.session, workspace });
     expect(cloud.requests[1]?.handoff?.objective).toBe('Is it complex or simple?');
@@ -304,7 +304,7 @@ describe('AgentEngine', () => {
     session.messages = Array.from({ length: 14 }, (_, index) => ({ id: `old-${index}`, role: index % 2 ? 'assistant' as const : 'user' as const, content: `${index}: ${'context '.repeat(80)}`, createdAt: new Date().toISOString() }));
     const local = new QueueProvider('local', [{ content: 'Shared compact summary', toolCalls: [], usage: { totalTokens: 42 } }]);
     const cloud = new QueueProvider('cloud', [{ content: 'cloud answer', toolCalls: [] }]);
-    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow' }, approvals), sessions, approvals });
+    const engine = new AgentEngine({ config, local, cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions, approvals });
     const result = await engine.run('Current follow-up', { session, workspace });
     expect(local.requests).toHaveLength(1);
     expect(cloud.requests[0]?.handoff?.summary).toBe('Shared compact summary');
@@ -321,7 +321,7 @@ describe('AgentEngine', () => {
     const session = await sessions.create(workspace, 'local');
     session.messages = Array.from({ length: 14 }, (_, index) => ({ id: `old-${index}`, role: 'user' as const, content: 'context '.repeat(80), createdAt: new Date().toISOString() }));
     const cloud = new QueueProvider('cloud', [{ content: 'must not run', toolCalls: [] }]);
-    const engine = new AgentEngine({ config, local: new QueueProvider('local', [new Error('Qwen offline')]), cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions, approvals });
+    const engine = new AgentEngine({ config, local: new QueueProvider('local', [new Error('Qwen offline')]), cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions, approvals });
     await expect(engine.run('Continue', { session, workspace })).rejects.toThrow('Retry with Qwen or use Codex');
     expect(cloud.requests).toHaveLength(0);
     expect(session.taskState.contextSummary).toBeUndefined();
@@ -335,7 +335,7 @@ describe('AgentEngine', () => {
     const session = await sessions.create(workspace, 'local');
     session.messages = Array.from({ length: 14 }, (_, index) => ({ id: `old-${index}`, role: 'user' as const, content: 'context '.repeat(80), createdAt: new Date().toISOString() }));
     const local = new QueueProvider('local', [{ content: '<tool_call><function=shell><parameter=command>Get-ChildItem</parameter></function></tool_call>', toolCalls: [] }]);
-    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'deny', mcp: 'allow', plugin: 'allow' }, approvals), sessions, approvals });
+    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'deny', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions, approvals });
     await expect(engine.run('Continue', { session, workspace })).rejects.toThrow('tool call instead of a factual summary');
     expect(session.taskState.contextSummary).toBeUndefined();
     expect(session.taskState.summaryCursor).toBeUndefined();
@@ -349,7 +349,7 @@ describe('AgentEngine', () => {
     session.taskState.contextSummary = '<tool_call><function=read><parameter=file_path>src/app.js</parameter></function></tool_call>';
     session.taskState.summaryCursor = 1;
     const local = new QueueProvider('local', [{ content: 'Continued safely', toolCalls: [] }]);
-    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'deny', mcp: 'allow', plugin: 'allow' }, approvals), sessions, approvals });
+    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'deny', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions, approvals });
     const result = await engine.run('Continue', { session, workspace });
     expect(result.session.taskState.contextSummary).toBeUndefined();
     expect(result.session.taskState.summaryCursor).toBe(0);
@@ -364,7 +364,7 @@ describe('AgentEngine', () => {
     const session = await sessions.create(workspace, 'cloud');
     session.messages = Array.from({ length: 14 }, (_, index) => ({ id: `old-${index}`, role: 'user' as const, content: 'context '.repeat(80), createdAt: new Date().toISOString() }));
     const cloud = new QueueProvider('cloud', [{ content: 'Codex compact summary', toolCalls: [] }, { content: 'Cloud task answer', toolCalls: [] }]);
-    const engine = new AgentEngine({ config, local: new QueueProvider('local', [new Error('Qwen offline')]), cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow' }, approvals), sessions, approvals });
+    const engine = new AgentEngine({ config, local: new QueueProvider('local', [new Error('Qwen offline')]), cloud, tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions, approvals });
     const result = await engine.run('Continue', { session, workspace });
     expect(cloud.requests).toHaveLength(2);
     expect(result.session.taskState.contextSummary).toContain('Codex compact summary');
@@ -378,12 +378,12 @@ describe('AgentEngine', () => {
     const toolCall = { content: '', toolCalls: [{ id: '1', name: 'read_file', arguments: '{"path":"missing"}' }] };
     const local = new QueueProvider('local', [toolCall, toolCall, { content: 'Reached the limit and summarized completed work', toolCalls: [] }]);
     const approvals = { approve: async () => true };
-    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
+    const engine = new AgentEngine({ config, local, cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions')), approvals });
     await expect(engine.run('loop')).resolves.toMatchObject({ result: 'Reached the limit and summarized completed work' });
     expect(local.requests.at(-1)?.tools).toBeUndefined();
 
     const controller = new AbortController(); controller.abort();
-    const cancelledEngine = new AgentEngine({ config, local: new QueueProvider('local', []), cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions2')), approvals });
+    const cancelledEngine = new AgentEngine({ config, local: new QueueProvider('local', []), cloud: new QueueProvider('cloud', []), tools: new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals), sessions: new SessionStore(path.join(workspace, '.sessions2')), approvals });
     await expect(cancelledEngine.run('cancel', { signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
   });
 });

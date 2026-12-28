@@ -8,6 +8,7 @@ import type { SkillCatalog } from './skills.js';
 import type { BackgroundProcessManager } from './background.js';
 import { parsePatch, planPatch } from './patch.js';
 import { globMatches } from './formatters.js';
+import { createWebfetchTool } from './web.js';
 
 const pathInput = z.object({ path: z.string().min(1).describe('Path relative to the active workspace. Do not construct or pass absolute temporary paths.') });
 const MAX_DEFAULT = 20_000;
@@ -178,6 +179,7 @@ export function createDefaultTools(maxOutput = MAX_DEFAULT, background?: Backgro
     }),
     wrap({ name: 'git_status', description: 'Show concise Git workspace status.', inputSchema: schema(z.object({})) }, 'git', 15_000, async (_input, context) => runProcess('git', ['status', '--short', '--branch'], context, { limit: maxOutput })),
     wrap({ name: 'git_diff', description: 'Show Git diff, optionally staged.', inputSchema: schema(z.object({ staged: z.boolean().default(false) })) }, 'git', 15_000, async (input, context) => { try { const data = z.object({ staged: z.boolean().default(false) }).parse(input); return runProcess('git', ['diff', ...(data.staged ? ['--staged'] : [])], context, { limit: maxOutput }); } catch (error) { return failure(error, 'validation'); } }),
+    createWebfetchTool({ maxOutput }),
   ];
 }
 

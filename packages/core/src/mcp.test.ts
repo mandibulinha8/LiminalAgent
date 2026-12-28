@@ -257,7 +257,7 @@ describe('MCP tool permissions', () => {
   afterAll(async () => { await manager.disconnect(); });
   const buildRegistry = (level: 'allow' | 'ask' | 'deny', approve: boolean): ToolRegistry => {
     const approvals = { approve: async () => approve };
-    return new ToolRegistry(createMcpTools(manager), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: level, plugin: 'allow' }, approvals);
+    return new ToolRegistry(createMcpTools(manager), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: level, plugin: 'allow', web: 'allow' }, approvals);
   };
 
   it('runs allowed mcp tools', async () => {
@@ -303,7 +303,7 @@ describe('MCP agent integration', () => {
     const engine = new AgentEngine({
       config, local,
       cloud: { id: 'cloud', kind: 'cloud', capabilities: { streaming: true, toolCalling: true, usage: true }, generate: async () => ({ content: '', toolCalls: [] }) } as ModelProvider,
-      tools: new ToolRegistry(createMcpTools(manager), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals),
+      tools: new ToolRegistry(createMcpTools(manager), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals),
       sessions: new SessionStore(path.join(workspace, '.sessions')), approvals,
     });
     const result = await engine.run('echo via mcp', { workspace });
@@ -387,7 +387,7 @@ describe('MCP skills (SEP-2640)', () => {
     const catalog = await SkillCatalog.discover(workspace, [], { homeDir: home });
     const manager = await connectFake({}, { approvals: { approve: async () => true } });
     const approvals = { approve: async () => true };
-    const registry = new ToolRegistry([createSkillTool(catalog, { manager })], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals);
+    const registry = new ToolRegistry([createSkillTool(catalog, { manager })], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals);
     const loaded = await registry.execute('skill', { id: 'fake:git-workflow' }, context());
     expect(loaded.ok).toBe(true);
     expect(loaded.output).toContain('Branch from main');
@@ -410,7 +410,7 @@ describe('MCP skills (SEP-2640)', () => {
     const engine = new AgentEngine({
       config, local,
       cloud: { id: 'cloud', kind: 'cloud', capabilities: { streaming: true, toolCalling: true, usage: true }, generate: async () => ({ content: '', toolCalls: [] }) } as ModelProvider,
-      tools: new ToolRegistry(createMcpTools(manager), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals),
+      tools: new ToolRegistry(createMcpTools(manager), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals),
       sessions: new SessionStore(path.join(workspace, '.sessions')), approvals, mcp: manager,
     });
     await engine.run('hello', { workspace });

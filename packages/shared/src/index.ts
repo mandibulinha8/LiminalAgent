@@ -92,7 +92,7 @@ export interface ModelProvider {
 }
 
 export type PermissionLevel = 'allow' | 'ask' | 'deny';
-export type PermissionKind = 'read' | 'write' | 'shell' | 'git' | 'cloud' | 'mcp' | 'plugin';
+export type PermissionKind = 'read' | 'write' | 'shell' | 'git' | 'cloud' | 'mcp' | 'plugin' | 'web';
 
 export interface ToolContext {
   workspace: string;

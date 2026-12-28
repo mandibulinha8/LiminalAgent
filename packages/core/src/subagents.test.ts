@@ -28,7 +28,7 @@ class QueueProvider implements ModelProvider {
   }
 }
 
-const permissionLevels = { read: 'allow' as const, write: 'allow' as const, shell: 'allow' as const, git: 'allow' as const, cloud: 'ask' as const, mcp: 'allow' as const, plugin: 'allow' as const };
+const permissionLevels = { read: 'allow' as const, write: 'allow' as const, shell: 'allow' as const, git: 'allow' as const, cloud: 'ask' as const, mcp: 'allow' as const, plugin: 'allow' as const, web: 'allow' as const };
 const approvals: ApprovalHandler = { approve: async () => true };
 
 const waitFor = async (condition: () => boolean, timeoutMs = 5_000): Promise<void> => {

@@ -44,7 +44,7 @@ describe('cloud Git end-to-end', () => {
     const config = defaultConfig();
     config.model.mode = 'cloud'; config.permissions.cloud = 'allow'; config.routing.requireApprovalBeforeCloud = false;
     const approvals = { approve: async () => true };
-    const tools = new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow' }, approvals);
+    const tools = new ToolRegistry(createDefaultTools(), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'allow', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals);
     const engine = new AgentEngine({
       config,
       local: new UnusedLocalProvider(),

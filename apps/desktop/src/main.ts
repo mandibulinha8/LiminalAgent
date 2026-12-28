@@ -304,6 +304,7 @@ const initialize = async (nextWorkspace: string, selected = true): Promise<void>
     cloud: config.permissions.cloud,
     mcp: config.permissions.mcp,
     plugin: config.permissions.plugin,
+    web: config.permissions.web,
   }, approvals);
   engine = new AgentEngine({
     config,

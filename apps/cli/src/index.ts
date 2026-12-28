@@ -92,6 +92,7 @@ const levels = {
   cloud: config.permissions.cloud,
   mcp: config.permissions.mcp,
   plugin: config.permissions.plugin,
+  web: config.permissions.web,
 };
 const skills = await SkillCatalog.discover(workspace, config.skills);
 const mcpManager = await McpManager.connect(config.mcp, {

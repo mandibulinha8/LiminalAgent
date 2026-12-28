@@ -117,7 +117,7 @@ describe('command shell blocks', () => {
 
   it('routes shell blocks through the shell tool: benign output is inserted, destructive commands are denied by policy', async () => {
     const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-commands-shell-'));
-    const tools = new ToolRegistry(createDefaultTools(100_000), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, { approve: async () => true });
+    const tools = new ToolRegistry(createDefaultTools(100_000), { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, { approve: async () => true });
     const rendered = await renderCommand('Output: !`echo hola`\nDanger: !`rm -rf /`', '', async (command) => {
       const result = await tools.execute('shell', { command }, { workspace });
       return result.ok ? result.output : `(command failed: ${result.output})`;
@@ -146,7 +146,7 @@ describe('agent command overrides', () => {
     return new AgentEngine({
       config, local,
       cloud: { id: 'cloud', kind: 'cloud', capabilities: { streaming: true, toolCalling: true, usage: true }, generate: async () => ({ content: 'cloud done', toolCalls: [] }) } as ModelProvider,
-      tools: new ToolRegistry([], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals),
+      tools: new ToolRegistry([], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals),
       sessions: new SessionStore(path.join(workspace, '.sessions')), approvals,
     });
   };
@@ -176,7 +176,7 @@ describe('agent command overrides', () => {
     const engine = new AgentEngine({
       config, local,
       cloud: { id: 'cloud', kind: 'cloud', capabilities: { streaming: true, toolCalling: true, usage: true }, generate: async (): Promise<GenerationResult> => { cloudCalls++; return { content: 'cloud done', toolCalls: [] }; } } as ModelProvider,
-      tools: new ToolRegistry([], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' }, approvals),
+      tools: new ToolRegistry([], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals),
       sessions: new SessionStore(path.join(workspace, '.sessions')), approvals,
     });
     const result = await engine.run('review this', { workspace, provider: 'cloud', reason: 'custom command /review' });

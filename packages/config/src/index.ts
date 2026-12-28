@@ -131,6 +131,8 @@ export const configSchema = z.object({
     mcp: permissionSchema.default('ask'),
     /** Plugin tools without an asserted category use this one (X4.4). */
     plugin: permissionSchema.default('ask'),
+    /** Web tools (T4 webfetch): additive category, ask by default. */
+    web: permissionSchema.default('ask'),
   }),
   context: z.object({
     strategy: z.enum(['opencode', 'incremental']).default('opencode'),

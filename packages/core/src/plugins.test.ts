@@ -10,7 +10,7 @@ import { PLUGIN_API_VERSION, PluginManager, type PluginSourceEntry } from './plu
 import { SessionStore } from './session.js';
 import { createDefaultTools, ToolRegistry } from './tools.js';
 
-const levels = { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow' } as const;
+const levels = { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' } as const;
 
 interface PluginLog {
   beforeModel: string[];
