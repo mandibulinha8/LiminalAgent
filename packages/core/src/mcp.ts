@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { McpServerConfig } from '@liminal/config';
 import type { ApprovalHandler, ToolContext, ToolResult, ToolSpec } from '@liminal/shared';
 import { parseFrontmatter } from './frontmatter.js';
+import { tokenizeCommandArguments } from './commands.js';
 import { truncateOutput } from './tools.js';
 
 export type McpServerState = 'connecting' | 'connected' | 'error' | 'awaiting-auth' | 'disabled';
@@ -64,6 +65,29 @@ export interface McpSkillEntry {
 }
 
 export type McpSkillLoadResult = { ok: true; output: string } | { ok: false; error: string; errorKind: 'validation' | 'permission' | 'execution' };
+
+/** X3.7: a resource exposed by a server with the `resources` capability. */
+export interface McpResourceEntry {
+  server: string;
+  uri: string;
+  name?: string;
+  description?: string;
+  mimeType?: string;
+}
+
+/** X3.7: a prompt argument declared by a server with the `prompts` capability. */
+export interface McpPromptArgument {
+  name: string;
+  required?: boolean;
+  description?: string;
+}
+
+export interface McpPromptEntry {
+  server: string;
+  name: string;
+  description?: string;
+  arguments: McpPromptArgument[];
+}
 
 const SKILLS_EXTENSION = 'io.modelcontextprotocol/skills';
 const MAX_SKILL_RESOURCES = 512;
@@ -400,6 +424,9 @@ interface ServerEntry {
   status: McpServerStatus;
   connection?: Connection | undefined;
   tools: McpToolEntry[];
+  /** X3.7: resources and prompts discovered at handshake (empty without the capability). */
+  resources: McpResourceEntry[];
+  prompts: McpPromptEntry[];
 }
 
 /**
@@ -420,7 +447,7 @@ export class McpManager {
     private readonly options: McpManagerOptions = {},
   ) {
     for (const [name, config] of Object.entries(configured)) {
-      this.entries.set(name, { name, config, status: { name, type: config.type, state: config.enabled ? 'connecting' : 'disabled', tools: [], warnings: [] }, tools: [] });
+      this.entries.set(name, { name, config, status: { name, type: config.type, state: config.enabled ? 'connecting' : 'disabled', tools: [], warnings: [] }, tools: [], resources: [], prompts: [] });
     }
   }
 
@@ -444,6 +471,22 @@ export class McpManager {
     return [
       'Available skills (served by MCP servers): load them with the skill tool using their exact id (server:skill). The user can force-load one by mentioning @<id> in a prompt.',
       ...advertised.map((skill) => `- ${skill.id}: ${skill.description}`),
+    ].join('\n');
+  }
+
+  /** X3.7: resources exposed by connected servers (servers with the `resources` capability). */
+  resources(): McpResourceEntry[] { return [...this.entries.values()].flatMap((entry) => entry.resources); }
+
+  /** X3.7: prompts exposed by connected servers (servers with the `prompts` capability). */
+  prompts(): McpPromptEntry[] { return [...this.entries.values()].flatMap((entry) => entry.prompts); }
+
+  /** X3.7: system-prompt block advertising MCP resources as additional context. */
+  renderResources(): string {
+    const all = this.resources();
+    if (!all.length) return '';
+    return [
+      'MCP resources (additional context served by MCP servers): call the mcp_resource tool without a uri to list them, or pass a uri (plus the server when several servers serve the same uri) to read one.',
+      ...all.map((resource) => `- ${resource.server}: ${resource.uri}${resource.name ? ` (${resource.name})` : ''}${resource.mimeType ? ` [${resource.mimeType}]` : ''}${resource.description ? ` — ${resource.description}` : ''}`),
     ].join('\n');
   }
 
@@ -501,7 +544,7 @@ export class McpManager {
     const connection = this.createConnection(entry);
     entry.connection = connection;
     try {
-      const result = await connection.request('initialize', { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: CLIENT_INFO }, this.options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT) as { serverInfo?: { name?: unknown; version?: unknown }; capabilities?: { extensions?: Record<string, unknown> } } | undefined;
+      const result = await connection.request('initialize', { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: CLIENT_INFO }, this.options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT) as { serverInfo?: { name?: unknown; version?: unknown }; capabilities?: { extensions?: Record<string, unknown>; resources?: unknown; prompts?: unknown } } | undefined;
       const info = result?.serverInfo;
       if (info?.name || info?.version) entry.status.serverInfo = { name: String(info.name ?? ''), version: String(info.version ?? '') };
       connection.notify('notifications/initialized');
@@ -511,6 +554,9 @@ export class McpManager {
       entry.status.state = 'connected';
       entry.status.error = undefined;
       if (result?.capabilities?.extensions && SKILLS_EXTENSION in result.capabilities.extensions) await this.refreshSkills(connection, entry);
+      // X3.7: resources and prompts are optional capabilities; discovery failure is a warning.
+      if (result?.capabilities?.resources) await this.refreshResources(connection, entry);
+      if (result?.capabilities?.prompts) await this.refreshPrompts(connection, entry);
       this.emit({ type: 'mcp-server-connected', server: entry.name, message: `connected; ${tools.length} tool${tools.length === 1 ? '' : 's'} exposed` });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -568,6 +614,65 @@ export class McpManager {
       }
     } catch (error) {
       entry.status.warnings.push(`skills discovery failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** X3.7: enumerate the server's resources (resources/list, paginated). */
+  private async refreshResources(connection: Connection, entry: ServerEntry): Promise<void> {
+    try {
+      entry.resources = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < MAX_TOOL_PAGES; page++) {
+        const result = await connection.request('resources/list', cursor ? { cursor } : {}, this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT) as { resources?: unknown[]; nextCursor?: string } | undefined;
+        for (const item of result?.resources ?? []) {
+          if (!item || typeof item !== 'object') continue;
+          const record = item as Record<string, unknown>;
+          if (typeof record['uri'] !== 'string' || !record['uri']) continue;
+          const resource: McpResourceEntry = { server: entry.name, uri: record['uri'] };
+          if (typeof record['name'] === 'string' && record['name']) resource.name = record['name'];
+          if (typeof record['description'] === 'string' && record['description']) resource.description = record['description'];
+          if (typeof record['mimeType'] === 'string' && record['mimeType']) resource.mimeType = record['mimeType'];
+          entry.resources.push(resource);
+        }
+        if (typeof result?.nextCursor !== 'string' || !result.nextCursor) break;
+        cursor = result.nextCursor;
+      }
+    } catch (error) {
+      entry.status.warnings.push(`resource discovery failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** X3.7: enumerate the server's prompts with their declared arguments (prompts/list, paginated). */
+  private async refreshPrompts(connection: Connection, entry: ServerEntry): Promise<void> {
+    try {
+      entry.prompts = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < MAX_TOOL_PAGES; page++) {
+        const result = await connection.request('prompts/list', cursor ? { cursor } : {}, this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT) as { prompts?: unknown[]; nextCursor?: string } | undefined;
+        for (const item of result?.prompts ?? []) {
+          if (!item || typeof item !== 'object') continue;
+          const record = item as Record<string, unknown>;
+          if (typeof record['name'] !== 'string' || !record['name']) continue;
+          const argumentsValue: McpPromptArgument[] = Array.isArray(record['arguments'])
+            ? record['arguments'].flatMap((arg) => {
+              if (!arg || typeof arg !== 'object') return [];
+              const argRecord = arg as Record<string, unknown>;
+              if (typeof argRecord['name'] !== 'string' || !argRecord['name']) return [];
+              const argument: McpPromptArgument = { name: argRecord['name'] };
+              if (typeof argRecord['required'] === 'boolean') argument.required = argRecord['required'];
+              if (typeof argRecord['description'] === 'string' && argRecord['description']) argument.description = argRecord['description'];
+              return [argument];
+            })
+            : [];
+          const prompt: McpPromptEntry = { server: entry.name, name: record['name'], arguments: argumentsValue };
+          if (typeof record['description'] === 'string' && record['description']) prompt.description = record['description'];
+          entry.prompts.push(prompt);
+        }
+        if (typeof result?.nextCursor !== 'string' || !result.nextCursor) break;
+        cursor = result.nextCursor;
+      }
+    } catch (error) {
+      entry.status.warnings.push(`prompt discovery failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -646,12 +751,12 @@ export class McpManager {
       // While acting on a skill, reads must resolve to URIs listed in the held entry.
       const listed = entry.resources.find((resource) => resource.uri === resourceUri);
       if (!listed) return { ok: false, error: `verification failure: ${resourceUri} is not listed in the ${entry.id} entry`, errorKind: 'execution' };
-      const read = await this.readResource(connection, entry, uri, listed);
+      const read = await this.readSkillResource(connection, entry, uri, listed);
       return read.ok ? { ok: true, output: read.output } : { ok: false, error: read.error, errorKind: 'execution' };
     }
     const listed = entry.resources.find((resource) => resource.uri === entry.uri);
     if (!listed) return { ok: false, error: `verification failure: ${entry.uri} is not listed in the ${entry.id} entry`, errorKind: 'execution' };
-    const read = await this.readResource(connection, entry, uri, listed);
+    const read = await this.readSkillResource(connection, entry, uri, listed);
     if (!read.ok) return { ok: false, error: read.error, errorKind: 'execution' };
     const parsed = parseFrontmatter(read.output);
     if (!deepEqual(parsed.data, entry.frontmatter)) return { ok: false, error: `verification failure: frontmatter of ${entry.id} does not match its listing`, errorKind: 'execution' };
@@ -664,7 +769,7 @@ export class McpManager {
     return { ok: true, output: lines.join('\n') };
   }
 
-  private async readResource(connection: Connection, entry: McpSkillEntry, uri: string, listed: McpSkillResource): Promise<{ ok: true; output: string } | { ok: false; error: string }> {
+  private async readSkillResource(connection: Connection, entry: McpSkillEntry, uri: string, listed: McpSkillResource): Promise<{ ok: true; output: string } | { ok: false; error: string }> {
     try {
       const result = await connection.request('resources/read', { uri }, this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT) as { contents?: unknown[] } | undefined;
       const contents = Array.isArray(result?.contents) ? result!.contents : [];
@@ -678,6 +783,81 @@ export class McpManager {
       return { ok: true, output: text };
     } catch (error) {
       return { ok: false, error: `reading ${uri} failed: ${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  /** X3.7: reads one discovered MCP resource (text contents joined; blobs noted, not decoded). */
+  async readResource(server: string | undefined, uri: string): Promise<McpSkillLoadResult> {
+    const target = uri.trim();
+    if (!target) return { ok: false, error: 'A resource uri is required.', errorKind: 'validation' };
+    const candidates = this.resources().filter((resource) => resource.uri === target && (server === undefined || resource.server === server));
+    if (!candidates.length) return { ok: false, error: `Unknown MCP resource${server ? ` on server ${server}` : ''}: ${target}`, errorKind: 'validation' };
+    if (server === undefined && new Set(candidates.map((resource) => resource.server)).size > 1) {
+      return { ok: false, error: `MCP resource ${target} is served by several servers (${candidates.map((resource) => resource.server).join(', ')}); pass the server to disambiguate.`, errorKind: 'validation' };
+    }
+    const chosen = candidates[0];
+    if (!chosen) return { ok: false, error: `Unknown MCP resource: ${target}`, errorKind: 'validation' };
+    const serverEntry = this.entries.get(chosen.server);
+    if (!serverEntry) return { ok: false, error: `MCP server ${chosen.server} is no longer configured`, errorKind: 'validation' };
+    let connection: Connection;
+    try {
+      connection = await this.ensureReady(serverEntry);
+    } catch (error) {
+      return { ok: false, error: `MCP server ${chosen.server} is unreachable: ${error instanceof Error ? error.message : String(error)}`, errorKind: 'execution' };
+    }
+    try {
+      const result = await connection.request('resources/read', { uri: target }, this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT) as { contents?: unknown[] } | undefined;
+      const contents = Array.isArray(result?.contents) ? result!.contents : [];
+      const parts: string[] = [];
+      for (const item of contents) {
+        if (!item || typeof item !== 'object') continue;
+        const block = item as Record<string, unknown>;
+        if (typeof block['text'] === 'string') parts.push(block['text']);
+        else if (typeof block['blob'] === 'string') {
+          const mime = typeof block['mimeType'] === 'string' ? block['mimeType'] : 'application/octet-stream';
+          parts.push(`(binary resource ${mime}: ${block['blob'].length} base64 characters, not rendered)`);
+        }
+      }
+      if (!parts.length) return { ok: false, error: `MCP resource ${target} returned no content`, errorKind: 'execution' };
+      const bounded = truncateOutput(this.redact(parts.join('\n\n')), this.options.maxOutputCharacters);
+      return { ok: true, output: bounded.output };
+    } catch (error) {
+      return { ok: false, error: `Reading ${target} failed: ${error instanceof Error ? error.message : String(error)}`, errorKind: 'execution' };
+    }
+  }
+
+  /** X3.7: renders one discovered MCP prompt (prompts/get) into its message text. */
+  async renderPrompt(id: string, args: Record<string, string> = {}): Promise<McpSkillLoadResult> {
+    const separator = id.indexOf(':');
+    const server = separator === -1 ? '' : id.slice(0, separator);
+    const name = separator === -1 ? id : id.slice(separator + 1);
+    const prompt = this.prompts().find((item) => item.server === server && item.name === name)
+      ?? this.prompts().find((item) => `${item.server}:${item.name}`.toLowerCase() === id.toLowerCase());
+    if (!prompt) return { ok: false, error: `Unknown MCP prompt: ${id}`, errorKind: 'validation' };
+    const serverEntry = this.entries.get(prompt.server);
+    if (!serverEntry) return { ok: false, error: `MCP server ${prompt.server} is no longer configured`, errorKind: 'validation' };
+    let connection: Connection;
+    try {
+      connection = await this.ensureReady(serverEntry);
+    } catch (error) {
+      return { ok: false, error: `MCP server ${prompt.server} is unreachable: ${error instanceof Error ? error.message : String(error)}`, errorKind: 'execution' };
+    }
+    try {
+      const result = await connection.request('prompts/get', { name: prompt.name, arguments: args }, this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT) as { messages?: unknown[] } | undefined;
+      const messages = Array.isArray(result?.messages) ? result!.messages : [];
+      const texts: string[] = [];
+      for (const item of messages) {
+        if (!item || typeof item !== 'object') continue;
+        const record = item as Record<string, unknown>;
+        const content = record['content'];
+        if (typeof content === 'string') texts.push(content);
+        else if (content && typeof content === 'object' && typeof (content as Record<string, unknown>)['text'] === 'string') texts.push((content as Record<string, unknown>)['text'] as string);
+      }
+      if (!texts.length) return { ok: false, error: `MCP prompt ${id} returned no messages`, errorKind: 'execution' };
+      const bounded = truncateOutput(this.redact(texts.join('\n\n')), this.options.maxOutputCharacters);
+      return { ok: true, output: bounded.output };
+    } catch (error) {
+      return { ok: false, error: `Rendering ${id} failed: ${error instanceof Error ? error.message : String(error)}`, errorKind: 'execution' };
     }
   }
 
@@ -695,11 +875,13 @@ export class McpManager {
     const connection = this.createConnection(entry);
     entry.connection = connection;
     try {
-      const result = await connection.request('initialize', { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: CLIENT_INFO }, this.options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT) as { capabilities?: { extensions?: Record<string, unknown> } } | undefined;
+      const result = await connection.request('initialize', { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: CLIENT_INFO }, this.options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT) as { capabilities?: { extensions?: Record<string, unknown>; resources?: unknown; prompts?: unknown } } | undefined;
       connection.notify('notifications/initialized');
       entry.status.state = 'connected';
       entry.status.error = undefined;
       if (result?.capabilities?.extensions && SKILLS_EXTENSION in result.capabilities.extensions) await this.refreshSkills(connection, entry);
+      if (result?.capabilities?.resources) await this.refreshResources(connection, entry);
+      if (result?.capabilities?.prompts) await this.refreshPrompts(connection, entry);
     } catch (error) {
       entry.connection = undefined;
       entry.status.state = error instanceof McpAuthError ? 'awaiting-auth' : 'error';
@@ -757,3 +939,45 @@ export const createMcpTools = (manager: McpManager): ToolSpec[] => manager.tools
   timeoutMs: manager.toolTimeoutMs,
   execute: async (input, context) => manager.callTool(entry.namespacedName, input, context),
 }));
+
+/**
+ * X3.7: parses raw slash-command text into MCP prompt arguments. Accepts either
+ * `name=value` tokens (matching the declared arguments) or, when the prompt
+ * declares exactly one argument, a bare string that becomes its value. Mirrors
+ * OpenCode command semantics closely enough for prompt rendering.
+ */
+export const parsePromptArguments = (raw: string, declared: McpPromptArgument[]): { values: Record<string, string>; error?: string } => {
+  const values: Record<string, string> = {};
+  const trimmed = raw.trim();
+  const declaredNames = declared.map((argument) => argument.name);
+  const requireAll = (): string | undefined => {
+    for (const argument of declared) {
+      if (argument.required && !(argument.name in values)) return `missing required argument "${argument.name}"`;
+    }
+    return undefined;
+  };
+  if (!trimmed) {
+    const missing = requireAll();
+    return missing ? { values, error: missing } : { values };
+  }
+  const tokens = tokenizeCommandArguments(trimmed);
+  const allKeyValue = tokens.every((token) => token.includes('='));
+  const noneKeyValue = tokens.every((token) => !token.includes('='));
+  if (allKeyValue) {
+    for (const token of tokens) {
+      const index = token.indexOf('=');
+      const key = token.slice(0, index);
+      if (!declaredNames.includes(key)) return { values, error: `unknown argument "${key}" (declared: ${declaredNames.join(', ') || '(none)'})` };
+      values[key] = token.slice(index + 1);
+    }
+  } else if (noneKeyValue) {
+    const first = declared[0];
+    if (declared.length === 1 && first) values[first.name] = trimmed;
+    else if (!declared.length) return { values, error: `unexpected arguments "${trimmed}" (the prompt declares none)` };
+    else return { values, error: `pass arguments as name=value (declared: ${declaredNames.join(', ')})` };
+  } else {
+    return { values, error: 'use either name=value tokens or a single bare value, not both' };
+  }
+  const missing = requireAll();
+  return missing ? { values, error: missing } : { values };
+};

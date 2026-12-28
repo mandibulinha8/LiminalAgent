@@ -1,7 +1,8 @@
 /* global process, setTimeout, Buffer */
 // Minimal MCP stdio server used by Liminal's test suite. Speaks just enough
 // JSON-RPC for initialize / notifications / tools/list / tools/call plus the
-// SEP-2640 skills extension (skills/list, skills/get, resources/read).
+// SEP-2640 skills extension (skills/list, skills/get, resources/read) and the
+// X3.7 resources/prompts capabilities (resources/list, prompts/list, prompts/get).
 // Env FAKE_PAGED=1 makes tools/list paginate across two pages.
 // Env FAKE_SKILLS_CORRUPT=1 makes resources/read return content that fails digest verification.
 import { createHash } from 'node:crypto';
@@ -57,6 +58,19 @@ const SKILL_FILES = new Map([
   ['skill://git-workflow/references/conventions.md', CONVENTIONS_MD],
 ]);
 
+// X3.7: resources and prompts exposed through the standard capabilities.
+const README_TEXT = '# Fake readme\n\nServed over MCP by the fake server.\n';
+const LOGO_BLOB = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+const RESOURCES = [
+  { uri: 'fake://readme', name: 'readme', description: 'Project readme served over MCP.', mimeType: 'text/markdown' },
+  { uri: 'fake://logo', name: 'logo', mimeType: 'image/png' },
+];
+const GREET_PROMPT = {
+  name: 'greet',
+  description: 'Greets someone by name.',
+  arguments: [{ name: 'who', required: true, description: 'Who to greet.' }],
+};
+
 const rl = createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   let message;
@@ -65,7 +79,7 @@ rl.on('line', (line) => {
   if (method === 'initialize') {
     return reply(id, {
       protocolVersion: '2024-11-05',
-      capabilities: { tools: {}, extensions: { 'io.modelcontextprotocol/skills': {} } },
+      capabilities: { tools: {}, extensions: { 'io.modelcontextprotocol/skills': {} }, resources: {}, prompts: {} },
       serverInfo: { name: 'fake-mcp', version: '1.2.3' },
     });
   }
@@ -88,12 +102,27 @@ rl.on('line', (line) => {
     if (uri === DYNAMIC_ENTRY.uri) return reply(id, { resultType: 'complete', skill: DYNAMIC_ENTRY });
     return fail(id ?? 0, -32602, `Unknown skill: ${uri}`);
   }
+  if (method === 'resources/list') {
+    return reply(id, { resources: RESOURCES });
+  }
   if (method === 'resources/read') {
     const uri = params?.uri;
+    if (uri === 'fake://readme') return reply(id, { contents: [{ uri, mimeType: 'text/markdown', text: README_TEXT }] });
+    if (uri === 'fake://logo') return reply(id, { contents: [{ uri, mimeType: 'image/png', blob: LOGO_BLOB }] });
     const text = SKILL_FILES.get(uri);
     if (text === undefined) return fail(id ?? 0, -32602, `Unknown resource: ${uri}`);
     const content = process.env['FAKE_SKILLS_CORRUPT'] === '1' && uri === 'skill://git-workflow/SKILL.md' ? CORRUPTED_MD : text;
     return reply(id, { contents: [{ uri, mimeType: 'text/markdown', text: content }] });
+  }
+  if (method === 'prompts/list') {
+    return reply(id, { prompts: [GREET_PROMPT] });
+  }
+  if (method === 'prompts/get') {
+    if (params?.name !== GREET_PROMPT.name) return fail(id ?? 0, -32602, `Unknown prompt: ${params?.name}`);
+    return reply(id, {
+      description: GREET_PROMPT.description,
+      messages: [{ role: 'user', content: { type: 'text', text: `Hello, ${params?.arguments?.who ?? 'stranger'}!` } }],
+    });
   }
   if (method === 'tools/call') {
     const name = params?.name;

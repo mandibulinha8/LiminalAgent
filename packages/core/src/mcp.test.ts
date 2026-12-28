@@ -7,10 +7,10 @@ import type { McpServerConfig } from '@liminal/config';
 import { defaultConfig } from '@liminal/config';
 import type { GenerationRequest, GenerationResult, ModelProvider } from '@liminal/shared';
 import { AgentEngine } from './agent.js';
-import { createMcpTools, McpManager } from './mcp.js';
+import { createMcpTools, McpManager, parsePromptArguments } from './mcp.js';
 import { SessionStore } from './session.js';
 import { SkillCatalog } from './skills.js';
-import { createSkillTool, ToolRegistry } from './tools.js';
+import { createMcpResourceTool, createSkillTool, ToolRegistry } from './tools.js';
 
 const FAKE_SERVER = fileURLToPath(new URL('../test/fixtures/fake-mcp-server.mjs', import.meta.url));
 
@@ -312,6 +312,127 @@ describe('MCP agent integration', () => {
     const followUp = requests[1]!.messages.map((message) => message.content).join('\n');
     expect(followUp).toContain('echo:via-agent');
     await manager.disconnect();
+  });
+
+  it('advertises discovered MCP resources as system-prompt context (X3.7)', async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), 'liminal-mcp-resources-'));
+    const manager = await connectFake();
+    const requests: GenerationRequest[] = [];
+    const local: ModelProvider = {
+      id: 'mock', kind: 'local', capabilities: { streaming: true, toolCalling: true, usage: true },
+      generate: async (request: GenerationRequest): Promise<GenerationResult> => {
+        requests.push(request);
+        return { content: 'Done', toolCalls: [] };
+      },
+    };
+    const approvals = { approve: async () => true };
+    const config = defaultConfig(); config.model.mode = 'local';
+    const engine = new AgentEngine({
+      config, local,
+      cloud: { id: 'cloud', kind: 'cloud', capabilities: { streaming: true, toolCalling: true, usage: true }, generate: async () => ({ content: '', toolCalls: [] }) } as ModelProvider,
+      tools: new ToolRegistry([createMcpResourceTool(manager)], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals),
+      sessions: new SessionStore(path.join(workspace, '.sessions')), approvals,
+      mcp: manager,
+    });
+    const result = await engine.run('list the resources', { workspace });
+    expect(result.result).toBe('Done');
+    const system = requests[0]!.messages[0]!.content;
+    expect(system).toContain('MCP resources');
+    expect(system).toContain('fake: fake://readme');
+    expect(system).toContain('fake: fake://logo');
+    await manager.disconnect();
+  });
+});
+
+describe('MCP resources and prompts (X3.7)', () => {
+  it('discovers resources and prompts at handshake', async () => {
+    const manager = await connectFake();
+    expect(manager.resources()).toEqual([
+      { server: 'fake', uri: 'fake://readme', name: 'readme', description: 'Project readme served over MCP.', mimeType: 'text/markdown' },
+      { server: 'fake', uri: 'fake://logo', name: 'logo', mimeType: 'image/png' },
+    ]);
+    expect(manager.prompts()).toEqual([
+      { server: 'fake', name: 'greet', description: 'Greets someone by name.', arguments: [{ name: 'who', required: true, description: 'Who to greet.' }] },
+    ]);
+    expect(manager.renderResources()).toContain('fake: fake://readme (readme) [text/markdown]');
+    await manager.disconnect();
+  });
+
+  it('reads text resources, notes blobs, and rejects unknown uris', async () => {
+    const manager = await connectFake();
+    const text = await manager.readResource(undefined, 'fake://readme');
+    expect(text.ok).toBe(true);
+    if (!text.ok) return;
+    expect(text.output).toContain('Served over MCP by the fake server.');
+    const blob = await manager.readResource(undefined, 'fake://logo');
+    expect(blob.ok).toBe(true);
+    if (!blob.ok) return;
+    expect(blob.output).toContain('binary resource image/png');
+    const unknown = await manager.readResource(undefined, 'fake://missing');
+    expect(unknown.ok).toBe(false);
+    if (unknown.ok) return;
+    expect(unknown.errorKind).toBe('validation');
+    await manager.disconnect();
+  });
+
+  it('renders prompts with their arguments and rejects unknown ids', async () => {
+    const manager = await connectFake();
+    const rendered = await manager.renderPrompt('fake:greet', { who: 'World' });
+    expect(rendered.ok).toBe(true);
+    if (!rendered.ok) return;
+    expect(rendered.output).toBe('Hello, World!');
+    const unknown = await manager.renderPrompt('fake:nope');
+    expect(unknown.ok).toBe(false);
+    if (unknown.ok) return;
+    expect(unknown.errorKind).toBe('validation');
+    await manager.disconnect();
+  });
+
+  it('serves resources through the mcp_resource tool', async () => {
+    const manager = await connectFake();
+    const approvals = { approve: async () => true };
+    const registry = new ToolRegistry([createMcpResourceTool(manager)], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'allow', plugin: 'allow', web: 'allow' }, approvals);
+    const listed = await registry.execute('mcp_resource', {}, context());
+    expect(listed.ok).toBe(true);
+    expect(listed.output).toContain('fake://readme');
+    expect(listed.output).toContain('fake://logo');
+    const read = await registry.execute('mcp_resource', { uri: 'fake://readme' }, context());
+    expect(read.ok).toBe(true);
+    expect(read.output).toContain('Served over MCP');
+    await manager.disconnect();
+  });
+
+  it('gates mcp_resource behind the mcp permission category', async () => {
+    const manager = await connectFake();
+    const registry = new ToolRegistry([createMcpResourceTool(manager)], { read: 'allow', write: 'allow', shell: 'allow', git: 'allow', cloud: 'ask', mcp: 'deny', plugin: 'allow', web: 'allow' }, { approve: async () => true });
+    const result = await registry.execute('mcp_resource', {}, context());
+    expect(result.ok).toBe(false);
+    expect(result.errorKind).toBe('permission');
+    await manager.disconnect();
+  });
+});
+
+describe('parsePromptArguments', () => {
+  const declared = [{ name: 'who', required: true }];
+
+  it('parses name=value tokens', () => {
+    expect(parsePromptArguments('who=Ada', declared)).toEqual({ values: { who: 'Ada' } });
+  });
+
+  it('accepts a bare value for single-argument prompts', () => {
+    expect(parsePromptArguments('Ada Lovelace', declared)).toEqual({ values: { who: 'Ada Lovelace' } });
+  });
+
+  it('reports missing required arguments', () => {
+    expect(parsePromptArguments('', declared).error).toMatch(/missing required argument "who"/);
+    expect(parsePromptArguments('', []).error).toBeUndefined();
+  });
+
+  it('reports unknown keys, bare values for multi-argument prompts, and mixed styles', () => {
+    expect(parsePromptArguments('other=1', declared).error).toMatch(/unknown argument "other"/);
+    expect(parsePromptArguments('bare', [{ name: 'a' }, { name: 'b' }]).error).toMatch(/name=value/);
+    expect(parsePromptArguments('who=Ada bare', declared).error).toMatch(/not both/);
+    expect(parsePromptArguments('bare', []).error).toMatch(/declares none/);
   });
 });
 

@@ -210,6 +210,34 @@ export const createSkillTool = (catalog: SkillCatalog, options?: { manager?: Mcp
   },
 });
 
+/** X3.7: the `mcp_resource` tool lists or reads the MCP resources served by connected servers. */
+export const createMcpResourceTool = (manager: McpManager): ToolSpec => ({
+  definition: {
+    name: 'mcp_resource',
+    description: 'List or read MCP resources served by connected MCP servers. Call without a uri to list every discovered resource (server, uri, name, mime type); pass a uri to read its content. Pass the server too when several servers serve the same uri.',
+    inputSchema: schema(z.object({
+      uri: z.string().min(1).optional().describe('Resource uri to read. Omit to list all discovered resources.'),
+      server: z.string().min(1).optional().describe('Server name filter; disambiguates uris served by several servers.'),
+    })),
+  },
+  permission: 'mcp',
+  timeoutMs: 60_000,
+  execute: async (input): Promise<ToolResult> => {
+    try {
+      const data = z.object({ uri: z.string().min(1).optional(), server: z.string().min(1).optional() }).parse(input);
+      if (data.uri === undefined) {
+        const resources = manager.resources();
+        if (!resources.length) return success('No MCP resources discovered yet (a server may still be connecting, or no configured server exposes the resources capability).');
+        const lines = resources.map((resource) => `- ${resource.server}: ${resource.uri}${resource.name ? ` (${resource.name})` : ''}${resource.mimeType ? ` [${resource.mimeType}]` : ''}${resource.description ? ` — ${resource.description}` : ''}`);
+        return success(lines.join('\n'), undefined, { count: resources.length });
+      }
+      const read = await manager.readResource(data.server, data.uri);
+      if (read.ok) return success(read.output);
+      return failure(read.error, read.errorKind);
+    } catch (error) { return failure(error, error instanceof z.ZodError ? 'validation' : 'execution'); }
+  },
+});
+
 /**
  * The `patch` tool (T2): applies a multi-file OpenCode-format patch atomically.
  * Every affected path passes through workspace containment and the existing

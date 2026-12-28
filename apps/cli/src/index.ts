@@ -5,7 +5,7 @@ import { stdin, stdout } from 'node:process';
 import { Command } from 'commander';
 import pino from 'pino';
 import { loadConfig } from '@liminal/config';
-import { AgentEngine, AgentRegistry, BackgroundProcessManager, CommandRegistry, createDefaultTools, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, mapCommandModel, McpManager, parseQuestionAnswer, PluginManager, RememberingApprovalHandler, renderCommand, resolveWebsearchProvider, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
+import { AgentEngine, AgentRegistry, BackgroundProcessManager, CommandRegistry, createDefaultTools, createMcpResourceTool, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, mapCommandModel, McpManager, parsePromptArguments, parseQuestionAnswer, PluginManager, RememberingApprovalHandler, renderCommand, resolveWebsearchProvider, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
 import { CodexCliProvider, LocalOpenAIProvider } from '@liminal/providers';
 import type { AgentEvent, ApprovalHandler, ApprovalRequest, ModelMode, ProviderKind, QuestionAnswer, QuestionHandler, QuestionSpec, Session } from '@liminal/shared';
 import { createId, nowIso } from '@liminal/shared';
@@ -103,7 +103,7 @@ const mcpManager = await McpManager.connect(config.mcp, {
     else if (event.type === 'mcp-warning' && !tui) stdout.write(`\n[mcp] ${event.server}: ${event.message}\n`);
   },
 });
-const mcpTools = config.permissions.mcp === 'deny' ? [] : createMcpTools(mcpManager);
+const mcpTools = config.permissions.mcp === 'deny' ? [] : [...createMcpTools(mcpManager), createMcpResourceTool(mcpManager)];
 // X4: plugins from .opencode/plugins/ and config `plugins`. A broken plugin is an issue, never fatal.
 const plugins = await PluginManager.create(workspace, config.plugins, {
   maxOutput: config.context.maxToolOutputCharacters,
@@ -226,7 +226,19 @@ const runCustomCommand = async (input: string): Promise<boolean> => {
   const match = /^\/([^\s]+)\s*([\s\S]*)$/.exec(input);
   if (!match) return false;
   const name = match[1]!;
-  if (!commands.get(name)) return false;
+  if (!commands.get(name)) {
+    // X3.7: MCP prompts are exposed as generated slash commands /server:prompt.
+    const prompt = mcpManager.prompts().find((item) => `${item.server}:${item.name}` === name);
+    if (!prompt) return false;
+    const parsed = parsePromptArguments((match[2] ?? '').trim(), prompt.arguments);
+    if (parsed.error) { reportCustomCommand(`/${name}: ${parsed.error}`); return true; }
+    try {
+      const rendered = await mcpManager.renderPrompt(name, parsed.values);
+      if (!rendered.ok) { reportCustomCommand(`/${name}: ${rendered.error}`); return true; }
+      await execute(rendered.output, { reason: `mcp prompt /${name}` });
+    } catch (error) { reportCustomCommand(`/${name} failed: ${error instanceof Error ? error.message : String(error)}`); }
+    return true;
+  }
   // Hot reload: edits to command files apply to the next invocation.
   commands = await CommandRegistry.discover(workspace, config.commands);
   const definition = commands.get(name);
@@ -260,9 +272,12 @@ const runCustomCommand = async (input: string): Promise<boolean> => {
 
 const customCommandLine = async (): Promise<string> => {
   commands = await CommandRegistry.discover(workspace, config.commands);
-  return commands.size
-    ? `\nCustom commands: ${commands.list().map((command) => `/${command.name}${command.description ? ` — ${command.description}` : ''}`).join(', ')}`
-    : '';
+  const lines = [
+    ...commands.list().map((command) => `/${command.name}${command.description ? ` — ${command.description}` : ''}`),
+    // X3.7: MCP prompts double as generated slash commands.
+    ...mcpManager.prompts().map((prompt) => `/${prompt.server}:${prompt.name}${prompt.description ? ` — ${prompt.description}` : ''}`),
+  ];
+  return lines.length ? `\nCustom commands: ${lines.join(', ')}` : '';
 };
 
 const mcpStatusLines = (): string[] => {

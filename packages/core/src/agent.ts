@@ -154,7 +154,11 @@ export class AgentEngine {
     await refreshInstructions(false);
     // Skills: advertise the catalog once per run and honor explicit @<id> mentions.
     const catalogBlock = this.deps.skills?.size ? renderSkillCatalog(this.deps.skills) : '';
-    const mcpBlock = this.deps.mcp?.skills().length ? this.deps.mcp.renderSkills() : '';
+    // X3.7: MCP resources join the advertised context when servers expose them.
+    const mcpBlock = [
+      this.deps.mcp?.skills().length ? this.deps.mcp.renderSkills() : '',
+      this.deps.mcp?.resources().length ? this.deps.mcp.renderResources() : '',
+    ].filter((block) => block.trim()).join('\n\n');
     const skillBlock = [catalogBlock, mcpBlock].filter((block) => block.trim()).join('\n\n');
     const manualSkillBlocks: string[] = [];
     if (this.deps.skills?.size || this.deps.mcp?.skills().length) {

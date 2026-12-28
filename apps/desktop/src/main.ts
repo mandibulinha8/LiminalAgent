@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { configSchema, loadConfig, type LiminalConfig } from '@liminal/config';
-import { AgentEngine, AgentRegistry, BackgroundProcessManager, createDefaultTools, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, McpManager, MultiAgentOrchestrator, PluginManager, RememberingApprovalHandler, resolveWebsearchProvider, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
+import { AgentEngine, AgentRegistry, BackgroundProcessManager, createDefaultTools, createMcpResourceTool, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, McpManager, MultiAgentOrchestrator, PluginManager, RememberingApprovalHandler, resolveWebsearchProvider, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
 import { CodexCliProvider, LocalOpenAIProvider, type LocalContextInspection } from '@liminal/providers';
 import type { AgentEvent, ApprovalHandler, ApprovalRequest, ExecutionParticipantUsage, ExecutionRunUsage, MessageAttachment, ModelMode, OrchestrationEvent, OrchestrationPlan, ProviderKind, QueuedRun, QuestionAnswer, QuestionHandler, QuestionSpec, Session, ToolSpec, Usage, UsageLedger } from '@liminal/shared';
 import type { DesktopEvent, DesktopSnapshot } from './contracts.js';
@@ -287,7 +287,7 @@ const initialize = async (nextWorkspace: string, selected = true): Promise<void>
   if (selectedAgent && !agentRegistry.get(selectedAgent)) selectedAgent = undefined;
   await mcpManager?.disconnect().catch(() => undefined);
   mcpManager = await McpManager.connect(config.mcp, { maxOutputCharacters: config.context.maxToolOutputCharacters, approvals });
-  mcpTools = config.permissions.mcp === 'deny' ? [] : createMcpTools(mcpManager);
+  mcpTools = config.permissions.mcp === 'deny' ? [] : [...createMcpTools(mcpManager), createMcpResourceTool(mcpManager)];
   // X4: plugins (.opencode/plugins/ + config `plugins`); a broken plugin warns but never blocks.
   pluginManager?.dispose();
   pluginManager = await PluginManager.create(workspace, config.plugins, {

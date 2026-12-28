@@ -7,7 +7,7 @@ import type { McpManager } from './mcp.js';
 import { SessionStore } from './session.js';
 import type { SkillCatalog } from './skills.js';
 import type { PluginManager } from './plugins.js';
-import { createDefaultTools, createPatchTool, createSkillTool, ToolRegistry } from './tools.js';
+import { createDefaultTools, createMcpResourceTool, createPatchTool, createSkillTool, ToolRegistry } from './tools.js';
 import { resolveWebsearchProvider } from './websearch.js';
 
 const REPORT_CHARACTERS = 4_000;
@@ -78,7 +78,7 @@ export class SubagentRunner {
       ...createDefaultTools(config.context.maxToolOutputCharacters, undefined, { websearch: resolveWebsearchProvider(config.websearch) }),
       createPatchTool(config.context.maxToolOutputCharacters),
       ...(this.deps.skills && (this.deps.skills.size || this.deps.mcpManager) ? [createSkillTool(this.deps.skills, this.deps.mcpManager ? { manager: this.deps.mcpManager } : undefined)] : []),
-      ...(this.deps.mcpManager ? createMcpTools(this.deps.mcpManager) : []),
+      ...(this.deps.mcpManager ? [...createMcpTools(this.deps.mcpManager), createMcpResourceTool(this.deps.mcpManager)] : []),
       ...(this.deps.plugins ? this.deps.plugins.tools() : []),
     ];
     return new ToolRegistry(tools, levels, this.deps.approvals);
