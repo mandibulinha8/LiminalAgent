@@ -4,7 +4,7 @@ import { truncateOutput } from './tools.js';
 /** T4: `webfetch` — textual GET of an http(s) URL, no binary bodies, bounded output. */
 const MAX_WEBFETCH_TIMEOUT = 120_000;
 const DEFAULT_WEBFETCH_TIMEOUT = 30_000;
-const USER_AGENT = 'Liminal/0.1 (+https://github.com/dfealo/LiminalAgent)';
+const USER_AGENT = 'Liminal/0.1 (+https://github.com/mandibulinha8/LiminalAgent)';
 
 const BINARY_TYPES = /^(image\/(?!svg\+xml)|video\/|audio\/|font\/|application\/(pdf|zip|gzip|x-tar|octet-stream|wasm)|application\/vnd)/;
 
