@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { configSchema, loadConfig, type LiminalConfig } from '@liminal/config';
-import { AgentEngine, AgentRegistry, BackgroundProcessManager, createDefaultTools, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, McpManager, MultiAgentOrchestrator, PluginManager, RememberingApprovalHandler, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
+import { AgentEngine, AgentRegistry, BackgroundProcessManager, createDefaultTools, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, McpManager, MultiAgentOrchestrator, PluginManager, RememberingApprovalHandler, resolveWebsearchProvider, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
 import { CodexCliProvider, LocalOpenAIProvider, type LocalContextInspection } from '@liminal/providers';
 import type { AgentEvent, ApprovalHandler, ApprovalRequest, ExecutionParticipantUsage, ExecutionRunUsage, MessageAttachment, ModelMode, OrchestrationEvent, OrchestrationPlan, ProviderKind, QueuedRun, QuestionAnswer, QuestionHandler, QuestionSpec, Session, ToolSpec, Usage, UsageLedger } from '@liminal/shared';
 import type { DesktopEvent, DesktopSnapshot } from './contracts.js';
@@ -296,7 +296,7 @@ const initialize = async (nextWorkspace: string, selected = true): Promise<void>
     // X4.5 hot reload: swap plugin tools in the running registry.
     onReload: (manager) => { runtimeTools?.replacePluginTools(manager.tools()); },
   });
-  runtimeTools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, backgroundManager), createPatchTool(config.context.maxToolOutputCharacters), createQuestionTool(new DesktopQuestions()), ...(skillCatalog.size || mcpManager.skills().length ? [createSkillTool(skillCatalog, { manager: mcpManager })] : []), ...mcpTools, ...pluginManager.tools()], {
+  runtimeTools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, backgroundManager, { websearch: resolveWebsearchProvider(config.websearch) }), createPatchTool(config.context.maxToolOutputCharacters), createQuestionTool(new DesktopQuestions()), ...(skillCatalog.size || mcpManager.skills().length ? [createSkillTool(skillCatalog, { manager: mcpManager })] : []), ...mcpTools, ...pluginManager.tools()], {
     read: config.permissions.read,
     write: config.permissions.fileEdits,
     shell: config.permissions.shell,

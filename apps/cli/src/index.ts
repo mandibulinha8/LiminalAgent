@@ -5,7 +5,7 @@ import { stdin, stdout } from 'node:process';
 import { Command } from 'commander';
 import pino from 'pino';
 import { loadConfig } from '@liminal/config';
-import { AgentEngine, AgentRegistry, BackgroundProcessManager, CommandRegistry, createDefaultTools, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, mapCommandModel, McpManager, parseQuestionAnswer, PluginManager, RememberingApprovalHandler, renderCommand, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
+import { AgentEngine, AgentRegistry, BackgroundProcessManager, CommandRegistry, createDefaultTools, createMcpTools, createPatchTool, createQuestionTool, createSkillTool, mapCommandModel, McpManager, parseQuestionAnswer, PluginManager, RememberingApprovalHandler, renderCommand, resolveWebsearchProvider, SessionStore, SkillCatalog, ToolRegistry } from '@liminal/core';
 import { CodexCliProvider, LocalOpenAIProvider } from '@liminal/providers';
 import type { AgentEvent, ApprovalHandler, ApprovalRequest, ModelMode, ProviderKind, QuestionAnswer, QuestionHandler, QuestionSpec, Session } from '@liminal/shared';
 import { createId, nowIso } from '@liminal/shared';
@@ -130,7 +130,7 @@ const background = new BackgroundProcessManager({
 process.once('exit', () => background.cancelAll());
 // T1: the question tool is interaction, not access — no permission category.
 const questions: QuestionHandler = tui ?? new TerminalQuestions();
-const tools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, background), createPatchTool(config.context.maxToolOutputCharacters), createQuestionTool(questions), ...(skills.size || mcpManager.skills().length ? [createSkillTool(skills, { manager: mcpManager })] : []), ...mcpTools, ...plugins.tools()], levels, approvals);
+const tools = new ToolRegistry([...createDefaultTools(config.context.maxToolOutputCharacters, background, { websearch: resolveWebsearchProvider(config.websearch) }), createPatchTool(config.context.maxToolOutputCharacters), createQuestionTool(questions), ...(skills.size || mcpManager.skills().length ? [createSkillTool(skills, { manager: mcpManager })] : []), ...mcpTools, ...plugins.tools()], levels, approvals);
 plugins.watch();
 // Agent profiles (OpenCode-compatible): built-ins, ~/.config/opencode/agents,
 // .opencode/agents, and config entries. The --agent flag must name a real agent.

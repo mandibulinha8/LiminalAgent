@@ -8,6 +8,7 @@ import { SessionStore } from './session.js';
 import type { SkillCatalog } from './skills.js';
 import type { PluginManager } from './plugins.js';
 import { createDefaultTools, createPatchTool, createSkillTool, ToolRegistry } from './tools.js';
+import { resolveWebsearchProvider } from './websearch.js';
 
 const REPORT_CHARACTERS = 4_000;
 
@@ -74,7 +75,7 @@ export class SubagentRunner {
     // The subagent tool itself is injected by AgentEngine (which owns depth and
     // cap accounting), so the child registry carries only the standard tools.
     const tools = [
-      ...createDefaultTools(config.context.maxToolOutputCharacters),
+      ...createDefaultTools(config.context.maxToolOutputCharacters, undefined, { websearch: resolveWebsearchProvider(config.websearch) }),
       createPatchTool(config.context.maxToolOutputCharacters),
       ...(this.deps.skills && (this.deps.skills.size || this.deps.mcpManager) ? [createSkillTool(this.deps.skills, this.deps.mcpManager ? { manager: this.deps.mcpManager } : undefined)] : []),
       ...(this.deps.mcpManager ? createMcpTools(this.deps.mcpManager) : []),

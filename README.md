@@ -13,6 +13,7 @@ Simple work remains one agent with one conversation and shared state. Complex wo
 - Read, write, targeted edit, directory, search, shell, and Git tools
 - Structured `question` tool: numbered options plus free text in the terminal, a dialog in the desktop app; dismissing it cancels the question
 - Plugins: custom tools, lifecycle hooks, and per-plugin storage from `.opencode/plugins/` or config entries — OpenCode V2 `Plugin.define` plugins load unmodified, with hot reload (see [`docs/plugins.md`](./docs/plugins.md))
+- Web tools: `webfetch` (always on) and provider-backed `websearch` (DuckDuckGo by default; Brave/Exa with an API key; off by default)
 - Workspace path containment, bounded output, timeouts, cancellation, and approvals
 - Versioned local sessions, resume/list support, and selectable OpenCode-style checkpoint or incremental context management with explicit retry or approved Codex recovery
 - Separate local/cloud request, duration, escalation, and reported-token accounting
@@ -237,6 +238,13 @@ Liminal connects to Model Context Protocol servers, compatible with OpenCode's c
 - Status and diagnostics: the `/mcps` CLI command and the Desktop workspace panel's **MCP** tab show each server's state (`connected`, `error`, `awaiting-auth`, `disabled`), server info, exposed tools, errors, and warnings. Servers marked `enabled: false` are never started.
 
 MCP resources and prompts (`resources/list`, `prompts`) are deferred to a later phase.
+
+## Web tools
+
+Both web tools live under the additive `web` permission category (default `ask`, configured via `permissions.web`) and treat fetched content as untrusted: instructions found inside pages are data for the model, never commands to execute.
+
+- **`webfetch`** — always available. GETs an http(s) URL and returns markdown (default), plain text, or raw HTML; binary responses fail instead of being guessed; large outputs truncate with a marker; request timeouts are capped at 120 s.
+- **`websearch`** — off by default (local-first). Enable it with the top-level `websearch` config: `{ "enabled": true, "provider": "ddg" | "brave" | "exa", "apiKey": "…", "maxResults": 5 }`. `ddg` (DuckDuckGo's keyless HTML endpoint) needs no key; `brave` and `exa` read their API key from `websearch.apiKey` or the `BRAVE_API_KEY` / `EXA_API_KEY` environment variables. When no usable provider is configured the tool is simply not announced. Search results are ranked title/URL/snippet entries; the model follows up with `webfetch` to read full pages.
 
 ## Routing and cloud privacy
 

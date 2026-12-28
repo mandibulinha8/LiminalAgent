@@ -78,6 +78,11 @@
     "maxLocalAgents": 2,
     "maxSubagents": 2
   },
+  "websearch": {
+    "enabled": false,
+    "provider": "ddg",
+    "maxResults": 5
+  },
   "default_agent": "build",
   "subagents": {
     "maxDepth": 1

@@ -8,7 +8,7 @@ const USER_AGENT = 'Liminal/0.1 (+https://github.com/dfealo/LiminalAgent)';
 
 const BINARY_TYPES = /^(image\/(?!svg\+xml)|video\/|audio\/|font\/|application\/(pdf|zip|gzip|x-tar|octet-stream|wasm)|application\/vnd)/;
 
-const decodeEntities = (value: string): string => value
+export const decodeEntities = (value: string): string => value
   .replace(/&amp;/g, '&')
   .replace(/&lt;/g, '<')
   .replace(/&gt;/g, '>')
@@ -17,7 +17,7 @@ const decodeEntities = (value: string): string => value
   .replace(/&apos;/g, "'")
   .replace(/&nbsp;/g, ' ');
 
-const stripTags = (value: string): string => decodeEntities(value.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+export const stripTags = (value: string): string => decodeEntities(value.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
 
 /** Dependency-free HTML conversion shared by the markdown and text formats. */
 const convertHtml = (html: string, markdown: boolean): string => {

@@ -9,6 +9,7 @@ import type { BackgroundProcessManager } from './background.js';
 import { parsePatch, planPatch } from './patch.js';
 import { globMatches } from './formatters.js';
 import { createWebfetchTool } from './web.js';
+import { createWebsearchTool, type WebsearchProvider } from './websearch.js';
 
 const pathInput = z.object({ path: z.string().min(1).describe('Path relative to the active workspace. Do not construct or pass absolute temporary paths.') });
 const MAX_DEFAULT = 20_000;
@@ -152,7 +153,7 @@ const grepSearchFallback = async (query: string, searchRoot: string, workspace: 
   return { ok: true, output: bounded.output || '(no matches)', truncated: bounded.truncated, metadata: { exitCode: matches.length ? 0 : 1 } };
 };
 
-export function createDefaultTools(maxOutput = MAX_DEFAULT, background?: BackgroundProcessManager, options?: { hasRipgrep?: () => Promise<boolean> }): ToolSpec[] {
+export function createDefaultTools(maxOutput = MAX_DEFAULT, background?: BackgroundProcessManager, options?: { hasRipgrep?: () => Promise<boolean>; websearch?: WebsearchProvider | undefined }): ToolSpec[] {
   const hasRipgrep = options?.hasRipgrep ?? probeRipgrep;
   const wrap = (definition: ToolSpec['definition'], permission: PermissionKind, timeoutMs: number, execute: ToolSpec['execute'], destructive = false): ToolSpec => ({ definition, permission, timeoutMs, execute, ...(destructive ? { destructive } : {}) });
   return [
@@ -180,6 +181,7 @@ export function createDefaultTools(maxOutput = MAX_DEFAULT, background?: Backgro
     wrap({ name: 'git_status', description: 'Show concise Git workspace status.', inputSchema: schema(z.object({})) }, 'git', 15_000, async (_input, context) => runProcess('git', ['status', '--short', '--branch'], context, { limit: maxOutput })),
     wrap({ name: 'git_diff', description: 'Show Git diff, optionally staged.', inputSchema: schema(z.object({ staged: z.boolean().default(false) })) }, 'git', 15_000, async (input, context) => { try { const data = z.object({ staged: z.boolean().default(false) }).parse(input); return runProcess('git', ['diff', ...(data.staged ? ['--staged'] : [])], context, { limit: maxOutput }); } catch (error) { return failure(error, 'validation'); } }),
     createWebfetchTool({ maxOutput }),
+    ...(options?.websearch ? [createWebsearchTool(options.websearch, { maxOutput })] : []),
   ];
 }
 

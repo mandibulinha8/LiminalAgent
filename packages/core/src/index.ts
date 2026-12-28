@@ -18,3 +18,4 @@ export * from './skills.js';
 export * from './tools.js';
 export * from './orchestration.js';
 export * from './web.js';
+export * from './websearch.js';

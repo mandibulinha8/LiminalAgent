@@ -156,6 +156,14 @@ export const configSchema = z.object({
     z.string().min(1),
     z.object({ package: z.string().min(1), options: z.record(z.string(), z.unknown()).default({}) }),
   ])).default([]),
+  /** Web search (T5): off by default (local-first); the tool is announced only with a usable provider. */
+  websearch: z.object({
+    enabled: z.boolean().default(false),
+    /** `ddg` needs no key; `brave`/`exa` need an API key (config or env). */
+    provider: z.enum(['brave', 'exa', 'ddg']).default('ddg'),
+    apiKey: z.string().min(1).optional(),
+    maxResults: z.number().int().min(1).max(10).default(5),
+  }).default({ enabled: false, provider: 'ddg', maxResults: 5 }),
   commands: z.record(z.string().min(1), z.object({
     template: z.string().min(1),
     description: z.string().optional(),
