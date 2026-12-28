@@ -73,10 +73,22 @@
     "maxToolOutputCharacters": 20000
   },
   "orchestration": {
-    "enabled": true,
+    "enabled": false,
     "autoDetectLocalSlots": true,
-    "maxLocalAgents": 3,
+    "maxLocalAgents": 2,
     "maxSubagents": 2
+  },
+  "default_agent": "build",
+  "subagents": {
+    "maxDepth": 1
+  },
+  "agents": {
+    "reviewer": {
+      "description": "Reviews diffs for correctness, tests, and edge cases",
+      "mode": "subagent",
+      "model": "local/qwen-local#high",
+      "steps": 8
+    }
   },
   "logging": {
     "level": "warn",

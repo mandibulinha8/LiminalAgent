@@ -85,9 +85,9 @@ The shipped full-screen TUI, production packaging, and first Electron desktop sl
 
 - [x] Add Qwen-generated plans with dynamic tasks, responsibilities, dependency DAGs, non-overlapping file ownership, shared contracts, and acceptance criteria.
 - [x] Persist each plan as `.liminal/runs/<run-id>/tasks.md` without overwriting a project's existing root `tasks.md`.
-- [x] Run up to two independent workers concurrently with separate sessions and disposable workspace copies; reject and discard changes outside the worker's owned paths, including shell-created files.
+- [x] Run up to two independent workers concurrently with separate sessions and detached Git worktrees that overlay the current dirty state, link dependency trees, clean stale crash artifacts, and fall back to disposable copies for non-Git projects; reject or hand off changes outside the worker's owned paths, including shell-created files.
 - [x] Merge dependency outputs before downstream work and keep the orchestrator model idle during worker execution.
-- [x] Detect llama.cpp parallel capacity from `/props.total_slots` or `/slots`, cap local agents at three, and expose validated Desktop settings.
+- [x] Detect llama.cpp parallel capacity from `/props.total_slots` or `/slots`, cap concurrent local workers at two, keep the coordinator model-idle during worker execution, and reuse one worker slot for final integration.
 - [x] Preserve explicit Cloud approval for Codex workers, then run final orchestrator integration, testing, and correction.
 
 ## Phase 6 — Advanced terminal UI (post-MVP)

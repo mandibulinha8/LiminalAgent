@@ -26,7 +26,7 @@ The full-screen TUI remains opt-in. A desktop preview now ships as a separate El
 - pnpm 10
 - `rg` (ripgrep) for search tools
 - Git for diff/status tools
-- A llama.cpp server for local execution
+- A llama.cpp-compatible server for local execution (llama.cpp or basalt)
 - Optional: an authenticated Codex CLI for cloud mode/escalation
 
 The project was verified with Node 26.13.1, pnpm 10.20.0, Git 2.55, and Codex CLI 0.171.0-alpha.13.
@@ -87,9 +87,9 @@ Copy `liminal.config.example.json` to `liminal.config.json` and adjust the local
 
 `context.strategy` defaults to `"opencode"`: Liminal sends the literal conversation until it reaches the configured context buffer, then replaces older exchanges with a model-written checkpoint while retaining `keepRecentTokens` of recent exchanges verbatim. `compactionBufferPercent` reserves 15% by default. Use `"incremental"` to restore the previous behavior, which writes bounded durable memory after every completed objective. Old session files remain compatible, and changing strategy does not delete their full persisted history. Tool-output pruning is not enabled implicitly.
 
-Complex tasks can use flat subagent orchestration when `orchestration.enabled` is true. Qwen produces a validated dependency graph with responsibilities, non-overlapping owned paths, shared contracts, and acceptance criteria, persisted at `.liminal/runs/<run-id>/tasks.md`. Up to two dynamically defined workers run in disposable isolated workspace copies. Worker shell commands never run in the canonical project; only changes matching the worker's ownership are merged. The orchestrator remains idle while workers run, then performs final integration and verification. Simple tasks keep the existing single-agent path.
+Complex tasks can use flat subagent orchestration when `orchestration.enabled` is explicitly set to true; it is disabled by default so normal runs enter the single-agent tool loop immediately. Qwen produces a validated dependency graph with responsibilities, non-overlapping owned paths, shared contracts, ordered steps, and acceptance criteria, persisted at `.liminal/runs/<run-id>/tasks.md`. Up to two dynamically defined workers run in isolated detached Git worktrees when the selected project belongs to a repository with a valid `HEAD`. Liminal overlays the complete current working-tree state—including uncommitted and untracked files—before work begins, links existing dependency trees instead of copying them, and integrates only ownership-approved changes after checking that the canonical files have not changed concurrently. Worktrees are removed and pruned after success, failure, cancellation, or retry; owner markers allow a later run to clean worktrees abandoned by a crashed process. Projects without Git or without an initial commit retain the disposable-copy fallback. Worker commands never run in the canonical checkout. The orchestrator remains idle while workers run, then performs final integration and verification.
 
-`orchestration.autoDetectLocalSlots` reads llama.cpp's `total_slots` from `/props`, falling back to `/slots`. `maxLocalAgents` is capped at 3 and includes the orchestrator; `maxSubagents` is capped at 2. Codex workers retain the existing explicit cloud approval policy.
+`orchestration.autoDetectLocalSlots` reads llama.cpp's `total_slots` from `/props`, falling back to `/slots`. Liminal runs at most two concurrent local workers. The coordinator does not reserve a third generation slot: it plans before worker execution, stays model-idle while they run, and reuses one worker slot for final integration. `maxSubagents` is capped at 2. To increase the actual per-slot context, llama.cpp itself must be started with `--parallel 2`; changing Liminal's concurrency cannot repartition a server that was started with three slots. Codex workers retain the existing explicit cloud approval policy.
 
 `enableThinking` defaults to `true` for stronger local-model performance. Liminal requests llama.cpp's `deepseek` reasoning response format, displays `reasoning_content` as a temporary `[thinking]` row in the full-screen TUI, and removes that row when the final answer starts. Reasoning is never persisted in the session or shown in the line-oriented transcript. Set it to `false` when lower latency matters more than deliberation.
 
@@ -114,6 +114,128 @@ Each generation request creates one JSONL file containing the complete redacted 
 
 These traces still contain prompts, conversation text, tool schemas, tool arguments, model output, and potentially project source code. Keep the mode disabled for normal use, inspect traces before sharing them, and delete them when the investigation is complete.
 
+## Basalt backend
+
+Liminal also runs against **basalt**, a llama.cpp-compatible local server (verified against basalt 0.10.0). Basalt exposes the same OpenAI-compatible surface (`/v1/chat/completions`, `/v1/models`) plus llama.cpp-style introspection (`/props`, `/health`), so the local provider works with one configuration change:
+
+```json
+{
+  "model": {
+    "local": {
+      "backend": "basalt",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "model": "qwen4-35b-a3b"
+    }
+  }
+}
+```
+
+`model.local.backend` accepts `llamacpp` (default), `basalt`, and `openai-compatible`. The backend label is used in connection errors and provider identity; capability behavior is never hardcoded per backend.
+
+### Capability detection
+
+Before the first generation, Liminal probes `/props` (`chat_template_caps`: tool calls, parallel tool calls, native reasoning effort, system role, preserve reasoning) and `/v1/models` (supported reasoning efforts, input modalities, load state). Detected capabilities are exposed on the provider and drive behavior:
+
+- **Reasoning effort**: when the server reports native `reasoning_effort` support, Liminal sends the OpenAI-standard parameter instead of the llama.cpp `reasoning_format: "deepseek"` template kwargs. The configured effort maps to `low → low`, `balanced → medium`, `high → xhigh`; disabling thinking sends `none`. Values are validated against the live server's supported list.
+- **Parallel tool calls**: when the server reports parallel tool calls as unsupported, the agent serializes tool execution instead of batching independent calls.
+- **Vision**: image attachments use the standard multimodal message format; basalt reports image input support, verified with a live 1x1-pixel test.
+- **Loading and sleep states**: while `/health` or `/v1/models` reports the model loading, Liminal waits with bounded polling and a progress notice instead of failing; a dead server remains a terminal error.
+
+Context size, temperature, and parallel slots are auto-detected exactly as with llama.cpp (basalt reports `n_ctx`, generation params, and `total_slots` through `/props`).
+
+### Desktop
+
+Desktop Settings exposes the backend selector, suggestions for local models fetched from `/v1/models` (context length and load state), and the local health indicator with detected context, temperature, reasoning efforts, vision, and loading state.
+
+### Live verification
+
+The opt-in live integration tests cover both backends. For basalt:
+
+```powershell
+$env:LIMINAL_LIVE_LOCAL = "1"
+$env:LIMINAL_LOCAL_BACKEND = "basalt"
+$env:LIMINAL_LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
+$env:LIMINAL_LOCAL_MODEL = "qwen4-35b-a3b"
+pnpm test packages/providers/src/local.live.test.ts
+```
+
+These runs include health, a short generation, capability detection with the native reasoning effort parameter, and a vision round-trip. They are never run automatically in CI.
+
+## Project instructions (AGENTS.md)
+
+Liminal loads ambient project instructions, compatible with the OpenCode/Claude Code convention:
+
+- A global file at `~/.config/liminal/AGENTS.md` (when present) is loaded first.
+- The active workspace's root `AGENTS.md` is loaded next; when a directory has no `AGENTS.md`, Liminal falls back to `CLAUDE.md`.
+- Additional sources can be configured with the top-level `instructions` array in `liminal.config.json`: relative paths, `~/` paths, absolute paths, globs (`*`, `?`, `**`), and HTTP(S) URLs. They load after the discovered files, in config order; a failed URL fetch keeps its last successfully fetched content.
+
+Instruction content is injected into the system prompt (after the workspace guidance, before durable session state) and is reloaded before every model request, so editing an `AGENTS.md` mid-session applies to the next request without a restart. Instructions are ambient context: they are never compacted away with conversation history.
+
+Set `LIMINAL_DISABLE_PROJECT_CONFIG=1` to skip workspace instruction files, or `LIMINAL_DISABLE_CLAUDE_CODE_PROMPT=1` to skip only `CLAUDE.md` fallbacks.
+
+## Skills
+
+Liminal discovers Agent Skills compatible with the OpenCode/Claude conventions — no file rewriting needed. Sources are scanned in increasing precedence (later sources replace earlier ones with the same id):
+
+1. `~/.claude/skills`, then the project's `.claude/skills`
+2. `~/.agents/skills`, then the project's `.agents/skills`
+3. `~/.config/opencode/skills`, then the project's `.opencode/skills`
+4. Directories configured in the top-level `skills` array of `liminal.config.json` (relative, `~/`, absolute paths, or HTTP catalog URLs)
+
+A skill is a `SKILL.md` inside a directory (supporting files such as `references/` and `scripts/` travel with it) or a flat `*.md` file. Optional frontmatter: `name`, `description`, `disable-model-invocation`, and OpenCode's `metadata.opencode/autoinvoke`. Skills with a description are advertised in the system prompt; the `skill` tool loads any discovered skill by id (permission category `read`). Referencing `@<skill-id>` in an objective loads that skill into the run context immediately.
+
+HTTP catalogs use OpenCode's layout: an `index.json` listing `{ name, version, files }` entries, fetched from `<base-url>/<entry>/<file>`. Entries are cached per version under `<workspace>/.liminal/skills-cache/` and re-fetched only when the version changes; cross-origin file URLs are rejected.
+
+### MCP-served skills (SEP-2640)
+
+Connected MCP servers can also serve Agent Skills through the `io.modelcontextprotocol/skills` extension. They are discovered from `skills/list` (no content is fetched ahead of need), advertised alongside filesystem skills with `<server>:<skill>` ids, and loaded through the same `skill` tool or an `@<server>:<skill>` mention. Loading verifies the fetched `SKILL.md` against the listing (size, SHA-256 digest, and frontmatter), enforces the extension's limits (512 resources / 16 MiB per skill), and asks for approval (`mcp` permission category) when a skill is loaded for the first time or its content changes. Supporting files listed in the entry can be read by passing their `uri` to the skill tool, with the same verification. Skills marked `resources: "dynamic"` are declined because they cannot be integrity-verified.
+
+## Agents and delegation
+
+Liminal exposes OpenCode-compatible agent profiles. Built-ins: `build` (the default primary agent with the full toolset), `plan` (explores and plans without write/edit tools; shell stays governed by the existing policy), `general` (broad delegated work), and `explore` (read-only inspection: read/list/glob/grep/git_status/git_diff). Custom agents are discovered from `~/.config/opencode/agents/` (global), `~/.config/liminal/agents/`, and the project's `.opencode/agents/` (hierarchical ids like `team/reviewer`) as markdown files with frontmatter: `description`, `mode` (`primary`/`subagent`/`all`), `model` (`provider/model#variant`; `#low`/`#medium`/`#high` map to a reasoning-effort override when the backend supports it), `system`, `steps`, `hidden`, `color`, `name`, and `disabled`. JSON definitions can be added under `agents.<id>` in the config; they merge over file definitions (scalars replace, prompts append). A built-in can be overridden with the same id or removed with `disabled: true`.
+
+Select the agent with the CLI `--agent <id>` flag or the `/agent [name]` command (listing without an argument, alias `/agents`); the choice persists on the session and survives resume. In the desktop app, use the agent picker in the composer. `default_agent` in the config sets the default for new sessions. Selecting an agent never changes the session's model mode.
+
+Agents can delegate through the `subagent` tool: the call returns immediately with the child session id, the child runs in the background under its own agent profile, and progress notifications reach the parent run. When the child finishes, its final report is injected into the parent conversation, and passing the child `sessionID` continues the same child conversation. `subagents.maxDepth` (default 1) bounds nesting.
+
+**Relationship with orchestration:** the two coexist. Flat orchestration (`orchestration.enabled`) is the planned mechanism for complex multi-component work: a validated DAG of up to `maxSubagents` workers in isolated worktrees with final integration. The `subagent` tool is on-demand delegation by a running agent — no plan, no worktrees, no ownership rules. To keep orchestrated runs bounded, workers inherit the `orchestration.maxSubagents` cap for their own `subagent` tool.
+
+## Custom commands
+
+Slash commands use the OpenCode format and are discovered from `~/.config/opencode/commands/`, `~/.config/liminal/commands/`, the project's `.opencode/commands/` (and legacy `.opencode/command/`), plus a `commands` map in `liminal.config.json`. Configured commands win over files; project commands win over global ones. Nested directories produce names with `/` (`team/review.md` → `/team/review`), and a custom command may replace a built-in one.
+
+Each command is a markdown prompt template with optional frontmatter: `description`, `agent`, `model`, and `subagent` (legacy alias `subtask`). Template placeholders follow OpenCode semantics:
+
+- `$ARGUMENTS` expands to the exact argument string.
+- `$1..$N` expand positionally; quotes group arguments and are removed; the highest position consumes its argument and everything after it; missing positions expand to empty strings.
+- Without placeholders, non-empty arguments are appended after a blank line.
+- `` !`command` `` blocks run before the prompt is sent, with their own placeholder expansion; their output is inserted into the prompt. **Security note**: Liminal runs these blocks through the existing shell tool, so they are subject to the shell permission policy and destructive-command denial (unlike OpenCode's unpermissioned flow). Only install commands from sources you trust.
+
+`model` accepts OpenCode-style `provider/model#variant` strings. Local providers (`basalt`, `llamacpp`, `openai-compatible`, or a bare model name) override the local model for that run; `cloud`/`codex` route the run to Codex. Unknown providers produce a clear error instead of a silent fallback. Commands are re-discovered before every invocation, so edits apply immediately without a restart. `agent` selects that profile for the command (validated against the agent registry before the prompt is sent); `subagent: true` runs the command in an isolated child session — the active conversation is preserved and receives the child's result or failure when it finishes.
+
+## MCP servers
+
+Liminal connects to Model Context Protocol servers, compatible with OpenCode's configuration format. Servers are declared under `mcp.servers` in `liminal.config.json` (OpenCode's direct `mcp.<name>` map is also accepted; OpenCode-only fields such as `codemode` are ignored with a warning):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "docs": { "type": "local", "command": ["npx", "-y", "docs-mcp"], "cwd": ".", "env": { "TOKEN": "{env:DOCS_TOKEN}" }, "enabled": true },
+      "search": { "type": "remote", "url": "https://example.com/mcp", "headers": { "authorization": "Bearer {env:SEARCH_TOKEN}" }, "enabled": true }
+    }
+  }
+}
+```
+
+- **Local servers** (`type: "local"`) spawn a stdio process (`command` array, optional `cwd`, `env`/`environment`, `enabled`). Windows `.cmd` launchers such as `npx` are handled through a shell wrapper automatically.
+- **Remote servers** (`type: "remote"`) speak streamable HTTP/SSE with JSON-RPC; session ids are reused and basic reconnection happens on the next tool call after a transport failure. Header values support `{env:VAR}` substitution so secrets stay out of the config file; missing variables produce a warning and the header is omitted. Interactive OAuth is not implemented yet: servers answering `401/403` are reported as `awaiting-auth` with an actionable message.
+- Tools are exposed with namespaced names (`server_tool`), keeping the server's descriptions and JSON Schema, bounded by the normal tool-output limits. Cancellation and timeouts follow the execution lifecycle; a crashed local process is respawned on the next call.
+- **Security**: MCP tool arguments are *not* contained to the workspace (they may legitimately reference other domains), so every MCP tool belongs to the new `mcp` permission category (default `ask`, configured via `permissions.mcp`). Approvals follow the existing per-launch semantics. Tool results are scanned for configured secrets (resolved `{env:VAR}` values, header values, and local server env values ≥ 8 characters) and redacted as `[redacted]`. Only connect servers you trust.
+- Status and diagnostics: the `/mcps` CLI command and the Desktop workspace panel's **MCP** tab show each server's state (`connected`, `error`, `awaiting-auth`, `disabled`), server info, exposed tools, errors, and warnings. Servers marked `enabled: false` are never started.
+
+MCP resources and prompts (`resources/list`, `prompts`) are deferred to a later phase.
+
 ## Routing and cloud privacy
 
 - `local`: Codex is never invoked.
@@ -126,7 +248,7 @@ The cloud handoff is deliberately bounded: objective, project name, Qwen's redac
 
 ### Task routing
 
-`local` always uses the configured local model and `cloud` always uses Codex. The CLI and trivial Desktop requests in `auto` use the ordered `routing.taskRouting` profiles. For substantive Desktop tasks, Qwen dynamically creates a short no-tools/no-thinking plan of two to four sequential phases, including each phase's name, instruction, and recommended provider. Desktop pauses before execution and shows a Local/Cloud picker for every phase; the user may accept, edit, or cancel the plan. Consecutive phases assigned to the same provider are executed as one continuous block, preserving prompt/KV reuse and updating memory only at actual provider boundaries. Accepting a plan containing Cloud is explicit Codex permission for the current launch, so no duplicate cloud confirmation appears. A configured cloud `deny` remains authoritative. If Qwen is unavailable, planning stops without silently starting Codex.
+`local` always uses the configured local model and `cloud` always uses Codex. In `auto`, the ordered `routing.taskRouting` profiles choose the initial provider and the agent begins its normal inspect/tool/edit loop immediately; there is no separate model call or confirmation step for phase planning. Cloud permission remains explicit and a configured cloud `deny` remains authoritative. Optional subagent orchestration has its own reviewed plan and is enabled explicitly in Desktop Settings.
 
 The desktop composer also exposes a task-profile selector. A manual profile wins over keyword matching, making exceptional routing decisions explicit. The ordered `complex-implementation` profile is checked first and demonstrates routing security, migration, concurrency, full-rewrite, and similarly named work to Codex; every keyword and assignment can be changed in Settings.
 
@@ -181,9 +303,11 @@ pnpm desktop:package:win
 The command writes an assisted NSIS installer and a portable x64 executable to `release/desktop/`. These local builds are unsigned, so Windows SmartScreen may warn until release signing is configured.
 On first launch the packaged application opens in a no-project state; choose a folder from the PROJECT control in the sidebar. Later launches restore the most recent valid project, and temporary portable-extraction directories are never treated as projects.
 
-It includes native project-folder selection, searchable and removable conversations, deletion of individual user or assistant messages, streamed responses, strict local/cloud overrides, editable Qwen-proposed phase routing in Auto mode, manual task profiles, cancellation, expandable tool activity, workspace files, Git status/diff, provider usage, and inline permission decisions. Parallel runs expose a flat three-column board for orchestrator and workers with models, tasks, status, progress, and reported token usage. Context can use the default OpenCode-style literal-history/checkpoint strategy or the previous incremental-memory strategy; only the latter adds a collapsed “Estado actualizado” disclosure after every task. All Qwen reasoning iterations in one run share a single collapsed “Pensó X…” disclosure; model-driven compaction is recorded separately.
+It includes native project-folder selection, searchable and removable conversations, deletion of individual user or assistant messages, streamed responses, strict local/cloud overrides, immediate task routing in Auto mode, manual task profiles, cancellation, expandable tool activity, workspace files, Git status/diff, provider usage, and inline permission decisions. Optional parallel runs expose a flat three-column board for orchestrator and workers with models, tasks, status, progress, and reported token usage. Context can use the default OpenCode-style literal-history/checkpoint strategy or the previous incremental-memory strategy; only the latter adds a collapsed “Estado actualizado” disclosure after every task. All Qwen reasoning iterations in one run share a single collapsed “Pensó X…” disclosure; model-driven compaction is recorded separately and rejects tool-call output instead of persisting it as a summary.
 
 While a run is active, the desktop composer accepts up to three additional messages. They persist with the conversation, appear as removable `En cola` entries, and run sequentially against the state produced by prior work. A separate stop control cancels only the active run. Safe shell commands and workspace file edits are always allowed; destructive command detection remains enforced.
+
+The desktop composer accepts up to four JPEG, PNG, WebP, or GIF images (8 MB each, 20 MB total). Images are previewed before sending, stored with the conversation, and sent through the OpenAI-compatible multimodal message format to llama.cpp. The selected local model and chat template must support vision. Cloud phases materialize private temporary image files for the Codex CLI `--image` option and delete them after the request.
 
 Settings edits the selected project's `liminal.config.json` through a validated main-process command. It covers the local endpoint/model/generation parameters, Qwen health, ordered task routes and their providers, permissions, Codex availability and approval, context strategy, and context limits. The renderer uses context isolation, sandboxing, a restrictive CSP, and a narrow preload bridge; it never receives direct Node or filesystem access.
 
