@@ -14,7 +14,7 @@ import { NativeTui, shouldUseTui } from './tui.js';
 const program = new Command()
   .name('liminal')
   .description('Local-first terminal coding agent')
-  .version('0.1.0')
+  .version('0.2.0')
   .argument('[instruction...]', 'instruction to execute; omit for interactive mode')
   .option('-m, --model <mode>', 'routing mode: auto, local, or cloud', 'auto')
   .option('-c, --config <path>', 'configuration file path')
@@ -339,7 +339,7 @@ if (tui) {
 } else if (instruction) {
   await execute(instruction); await mcpManager.disconnect(); terminal!.close();
 } else {
-  stdout.write(`Liminal 0.1.0 — ${engine.getMode()} mode — agent ${currentAgentId()} — ${workspace}\nType /help for commands. Ctrl+C cancels a run.\n`);
+  stdout.write(`Liminal 0.2.0 — ${engine.getMode()} mode — agent ${currentAgentId()} — ${workspace}\nType /help for commands. Ctrl+C cancels a run.\n`);
   let exiting = false;
   while (!exiting) {
     stdout.write(`\nliminal (${currentAgentId()})> `);

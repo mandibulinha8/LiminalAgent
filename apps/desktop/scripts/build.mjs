@@ -1,8 +1,9 @@
-import { copyFile, mkdir, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { build } from 'esbuild';
 
 const root = path.resolve(import.meta.dirname, '..');
+const rootPkg = JSON.parse(await readFile(path.join(root, '../../package.json'), 'utf8'));
 const outdir = path.join(root, 'dist');
 const assets = path.join(outdir, 'assets');
 await mkdir(outdir, { recursive: true });
@@ -16,5 +17,5 @@ await Promise.all([
   copyFile(path.join(root, 'src/styles.css'), path.join(outdir, 'styles.css')),
   copyFile(path.resolve(root, '../../liminallogo.png'), path.join(assets, 'liminallogo.png')),
   copyFile(path.resolve(root, '../../liminalsmall.png'), path.join(assets, 'liminalsmall.png')),
-  writeFile(path.join(outdir, 'package.json'), JSON.stringify({ name: 'liminal-desktop', version: '0.1.0', private: true, type: 'module', main: 'main.mjs' }, null, 2), 'utf8'),
+  writeFile(path.join(outdir, 'package.json'), JSON.stringify({ name: 'liminal-desktop', version: rootPkg.version, private: true, type: 'module', main: 'main.mjs' }, null, 2), 'utf8'),
 ]);

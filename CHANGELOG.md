@@ -1,13 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-28
 
 - Replace keyword-only routing for substantive Auto tasks in Desktop with a dynamic Qwen-generated phase plan. Users can change each phase between Local Qwen and Cloud Codex before starting; accepting Cloud grants launch-scoped permission without a duplicate prompt, while configured denial remains authoritative. Local and Cloud modes remain strict overrides.
 - Merge adjacent confirmed phases assigned to the same provider into one execution block, avoiding redundant agent runs, memory updates, and prompt-cache churn.
 - Adopt `reasoning-replay-v1` for the local agent: structured tool-step reasoning replay, conventional coding-tool names with legacy aliases, direct textual tool results, tool-only assistant messages with null content on the wire, and ordered concurrent execution of independent tool calls.
 - Harden replay execution: parallelize only consecutive read-only calls, serialize mutations, defer test commands until same-turn file edits finish, preserve active tool turns atomically during context selection, and distill still-relevant reasoning decisions during compaction.
 
-## Desktop preview
+### Desktop preview
 
 - Added an isolated Electron desktop application with a Claude Desktop-inspired conversation layout.
 - Added workspace selection, persisted chat resume, local health, streaming, model routing, cancellation, tool activity, and launch-scoped inline approvals.

@@ -127,7 +127,7 @@ interface Connection {
 }
 
 const PROTOCOL_VERSION = '2024-11-05';
-const CLIENT_INFO = { name: 'liminal', version: '0.1.0' };
+const CLIENT_INFO = { name: 'liminal', version: '0.2.0' };
 const DEFAULT_HANDSHAKE_TIMEOUT = 20_000;
 const DEFAULT_REQUEST_TIMEOUT = 30_000;
 const DEFAULT_TOOL_TIMEOUT = 120_000;

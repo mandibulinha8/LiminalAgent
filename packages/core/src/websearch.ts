@@ -3,7 +3,7 @@ import { truncateOutput } from './tools.js';
 import { stripTags } from './web.js';
 
 /** T5: `websearch` — provider-backed web search; announced only when a provider resolves. */
-const USER_AGENT = 'Liminal/0.1 (+https://github.com/mandibulinha8/LiminalAgent)';
+const USER_AGENT = 'Liminal/0.2 (+https://github.com/mandibulinha8/LiminalAgent)';
 const WEBSEARCH_TIMEOUT_MS = 20_000;
 const SNIPPET_LIMIT = 400;
 
